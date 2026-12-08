@@ -85,6 +85,10 @@ class MainActivity : Activity() {
     private lateinit var findCount: TextView
     private lateinit var refresher: androidx.swiperefreshlayout.widget.SwipeRefreshLayout
     @Volatile private var autoSyncing = false
+    private lateinit var sugBox: LinearLayout
+    private lateinit var sugScroll: ScrollView
+    private var sugGen = 0
+    private val sugHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var lastAutoTry = 0L
     private lateinit var overlayHost: FrameLayout
     private var overlayView: View? = null
@@ -200,6 +204,12 @@ class MainActivity : Activity() {
             }
         }
         top.addView(address)
+        address.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: android.text.Editable?) { if (address.hasFocus()) refreshSuggest() }
+        })
+        address.setOnFocusChangeListener { _, has -> if (has) refreshSuggest() else { sugGen++; sugScroll.visibility = View.GONE } }
         tabCount = roundBtn("1", 13) { showTabs() }.apply {
             setTypeface(typeface, Typeface.BOLD)
             background = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(dp(2), TEXT); cornerRadius = dp(8).toFloat() }
@@ -254,13 +264,16 @@ class MainActivity : Activity() {
         overlayHost = FrameLayout(this)
         val frame = FrameLayout(this)
         frame.addView(root, FrameLayout.LayoutParams(-1, -1))
+        sugBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        sugScroll = ScrollView(this).apply { setBackgroundColor(BAR); visibility = View.GONE; elevation = dp(6).toFloat(); addView(sugBox) }
+        frame.addView(sugScroll, FrameLayout.LayoutParams(-1, -2).apply { topMargin = dp(59) })
         frame.addView(overlayHost, FrameLayout.LayoutParams(-1, -1))
         setContentView(frame)
     }
 
     // ---------- Vollbild-Fenster (Tabs, Downloads) ----------
     private fun showOverlay(title: String, body: View, actions: List<Pair<String, () -> Unit>> = emptyList()) {
-        closeOverlay(); hideKeyboard()
+        closeOverlay(); hideKeyboard(); sugScroll.visibility = View.GONE
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); isClickable = true }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(BAR); setPadding(dp(16), dp(6), dp(4), dp(6)) }
         head.addView(TextView(this).apply {
@@ -1737,6 +1750,63 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // ---------- Vorschlaege unter der Adressleiste: Lesezeichen, Verlauf, Google-Suchvorschlaege ----------
+    private class Sug(val icon: String, val label: String, val sub: String, val target: String)
+
+    private fun suggestEnabled() = prefs().getBoolean("searchsuggest", true)
+
+    private fun refreshSuggest() {
+        val text = address.text.toString().trim(); val q = text.lowercase()
+        val gen = ++sugGen
+        sugHandler.removeCallbacksAndMessages(null)
+        val rows = ArrayList<Sug>()
+        if (q.isEmpty()) {
+            loadList("history").take(6).forEach { rows.add(Sug("\uD83D\uDD52", it.first, it.second, it.second)) }
+        } else {
+            fun hit(a: String) = a.lowercase().contains(q)
+            loadList("bookmarks").filter { hit(it.first) || hit(it.second) }.take(3).forEach { rows.add(Sug("\u2605", it.first, it.second, it.second)) }
+            loadList("history").filter { h -> (hit(h.first) || hit(h.second)) && rows.none { it.target == h.second } }.take(4).forEach { rows.add(Sug("\uD83D\uDD52", it.first, it.second, it.second)) }
+        }
+        showSuggest(rows)
+        if (suggestEnabled() && q.length >= 2 && !Regex("^[A-Za-z]+://").containsMatchIn(q)) {
+            sugHandler.postDelayed({
+                Thread {
+                    val found = ArrayList<String>()
+                    try {
+                        val c = java.net.URL("https://suggestqueries.google.com/complete/search?client=firefox&hl=de&q=" + Uri.encode(text)).openConnection() as java.net.HttpURLConnection
+                        c.connectTimeout = 2000; c.readTimeout = 2000
+                        val arr = org.json.JSONArray(c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }).getJSONArray(1)
+                        for (i in 0 until minOf(5, arr.length())) found.add(arr.getString(i))
+                    } catch (e: Exception) { /* offline: nur lokale Vorschlaege */ }
+                    runOnUiThread {
+                        if (gen == sugGen && address.hasFocus() && found.isNotEmpty()) {
+                            val all = ArrayList(rows)
+                            found.forEach { all.add(Sug("\uD83D\uDD0D", it, "", it)) }
+                            showSuggest(all.take(10))
+                        }
+                    }
+                }.start()
+            }, 200)
+        }
+    }
+
+    private fun showSuggest(rows: List<Sug>) {
+        sugBox.removeAllViews()
+        if (rows.isEmpty() || !address.hasFocus()) { sugScroll.visibility = View.GONE; return }
+        for (r in rows) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(8)) }
+            row.addView(TextView(this).apply { text = r.icon; setTextColor(SUB); textSize = 15f; gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(30), -2) })
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+            col.addView(TextView(this).apply { text = r.label; setTextColor(TEXT); textSize = 15f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            if (r.sub.isNotEmpty()) col.addView(TextView(this).apply { text = r.sub; setTextColor(SUB); textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            row.addView(col)
+            row.setOnClickListener { address.clearFocus(); hideKeyboard(); go(r.target) }
+            sugBox.addView(row)
+        }
+        sugScroll.layoutParams = (sugScroll.layoutParams as FrameLayout.LayoutParams).apply { height = -2 }
+        sugScroll.visibility = View.VISIBLE
+    }
+
     private fun showSettings() = menu("Einstellungen", listOf(
         "Tab-Ansicht: " + tabViewLabel() to { chooseTabView() },
         "Werbeblocker: " + (if (Blocker.enabled) "an" else "aus") + " (" + Blocker.blockedCount + " gesperrt)" to {
@@ -1749,6 +1819,9 @@ class MainActivity : Activity() {
         },
         "Automatischer PC-Abgleich im WLAN: " + (if (prefs().getBoolean("autosync", true)) "an" else "aus") to {
             prefs().edit().putBoolean("autosync", !prefs().getBoolean("autosync", true)).apply()
+        },
+        "Suchvorschläge: " + (if (suggestEnabled()) "an" else "aus") to {
+            prefs().edit().putBoolean("searchsuggest", !suggestEnabled()).apply()
         },
         "Seiten ohne Speichern-Angebot zurücksetzen (" + neverList().size + ")" to { prefs().edit().remove("neversave").apply(); toast("Zurückgesetzt") },
         "Seiten-Berechtigungen" to { showSitePerms() },
