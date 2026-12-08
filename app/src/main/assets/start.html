@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="de">
+<head><meta name="color-scheme" content="dark">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Startseite</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; font-family: system-ui, sans-serif; color: #f2f2f8; }
+  :root { --c1: #3b2a7a; --c2: #1a1530; --accent: #7c5cff; }
+  body { background: radial-gradient(1200px 700px at 50% -10%, var(--c1) 0%, var(--c2) 45%, #0d0d14 100%) fixed; display: flex; flex-direction: column; align-items: center; padding-top: 7vh; }
+  #clock { font-size: 56px; font-weight: 200; letter-spacing: 2px; }
+  #date { margin-top: 2px; color: #b9b3d6; font-size: 15px; }
+  form { margin: 34px 0 40px; width: min(640px, 88vw); display: flex; gap: 8px; }
+  input[type=search] { flex: 1; height: 50px; padding: 0 22px; border: 1px solid rgba(255,255,255,.12); border-radius: 26px; background: rgba(255,255,255,.08);
+    color: #fff; font-size: 17px; outline: 0; backdrop-filter: blur(8px); }
+  input[type=search]:focus { border-color: var(--accent); background: rgba(255,255,255,.12); }
+  select { height: 50px; padding: 0 12px; border: 1px solid rgba(255,255,255,.12); border-radius: 26px; background: rgba(255,255,255,.08); color: #fff; font-size: 13px; outline: 0; }
+  select option { color: #000; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, 92px); gap: 12px; justify-content: center; width: min(980px, 92vw); }
+  .tile { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; position: relative; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 14px 4px 10px; border-radius: 16px;
+    background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.07); color: inherit; text-decoration: none; transition: transform .12s, background .12s; }
+  .tile:hover { transform: translateY(-3px); background: rgba(255,255,255,.12); }
+  .ico { width: 48px; height: 48px; border-radius: 12px; display: grid; place-items: center; font-size: 22px; font-weight: 600; color: #fff; overflow: hidden; }
+  .ico img { width: 32px; height: 32px; }
+  .name { max-width: 84px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e1def2; }
+  .add { cursor: pointer; background: transparent; border-style: dashed; }
+  .add .ico { background: rgba(255,255,255,.08); font-size: 28px; font-weight: 300; }
+  dialog { border: 1px solid rgba(255,255,255,.15); border-radius: 16px; background: #1b1830; color: #fff; padding: 22px; width: min(360px, 88vw); }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  dialog label { display: block; margin: 10px 0 4px; font-size: 12px; color: #b9b3d6; }
+  dialog input { width: 100%; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,.15); background: rgba(255,255,255,.07); color: #fff; font-size: 14px; outline: 0; }
+  dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  dialog button { height: 36px; padding: 0 16px; border: 0; border-radius: 10px; background: rgba(255,255,255,.1); color: #fff; font-size: 13px; cursor: pointer; }
+  dialog button.primary { background: #7c5cff; }
+</style>
+</head>
+<body>
+  <div id="clock"></div>
+  <div id="date"></div>
+  <form id="f">
+    <input type="search" id="q" placeholder="Mit Google suchen" autofocus autocomplete="off">
+    <select id="engine" hidden>
+      <option value="https://www.google.com/search?q=">Google</option>
+    </select>
+  </form>
+  <div id="grid"></div>
+
+
+  <dialog id="mdlg">
+    <h3 id="mh" style="margin:0 0 10px"></h3>
+    <div class="row" style="flex-direction:column;gap:8px;margin-top:6px">
+      <button id="mb" type="button">Bearbeiten</button>
+      <button id="md" type="button" style="background:#7a2431">Löschen</button>
+      <button id="mc" type="button">Abbrechen</button>
+    </div>
+  </dialog>
+  <dialog id="dlg">
+    <h3 id="dh" style="margin:0 0 6px">Schnellzugriff hinzufügen</h3>
+    <label for="dn">Name</label><input id="dn" autocomplete="off">
+    <label for="du">Adresse</label><input id="du" placeholder="beispiel.de" autocomplete="off">
+    <div class="row"><button id="dc" type="button">Abbrechen</button><button id="ds" class="primary" type="button">Speichern</button></div>
+  </dialog>
+
+<script>
+(function () {
+  var DEFAULTS = [
+    { title: 'YouTube', url: 'https://www.youtube.com' },
+    { title: 'Twitch', url: 'https://www.twitch.tv' },
+    { title: 'Reddit', url: 'https://www.reddit.com' },
+    { title: 'GitHub', url: 'https://github.com' },
+    { title: 'Wikipedia', url: 'https://de.wikipedia.org' },
+    { title: 'Steam', url: 'https://store.steampowered.com' }
+  ];
+  var COLORS = ['#e5484d', '#8d72ff', '#2f9e8f', '#d98a1f', '#3b82f6', '#c2478c', '#4f9d4f', '#5b6577'];
+
+  function load() {
+    try {
+      var d = JSON.parse(localStorage.getItem('dial'));
+      if (Array.isArray(d)) return d;
+    } catch (e) {}
+    return DEFAULTS.slice();
+  }
+  function save(d) { localStorage.setItem('dial', JSON.stringify(d)); }
+  var dial = load();
+
+  function norm(u) {
+    u = u.trim(); if (!u) return '';
+    if (/^https?:\/\//i.test(u)) return u;
+    return (/^(localhost|\d+\.\d+\.\d+\.\d+)/.test(u) ? 'http://' : 'https://') + u;
+  }
+
+  var editIdx = -1;
+  function startEdit(idx) {
+    editIdx = idx;
+    document.getElementById('dh').textContent = 'Schnellzugriff bearbeiten';
+    document.getElementById('dn').value = dial[idx].title; document.getElementById('du').value = dial[idx].url;
+    document.getElementById('dlg').showModal(); document.getElementById('dn').focus();
+  }
+  function tileMenu(idx) {
+    document.getElementById('mh').textContent = dial[idx].title;
+    var m = document.getElementById('mdlg');
+    document.getElementById('mb').onclick = function () { m.close(); startEdit(idx); };
+    document.getElementById('md').onclick = function () { m.close(); dial.splice(idx, 1); save(dial); render(); };
+    document.getElementById('mc').onclick = function () { m.close(); };
+    m.showModal();
+  }
+  // Rechtsklick auf eine Kachel -> "Kachel bearbeiten" (wird vom Browser aufgerufen)
+  window.__editTile = function (href) {
+    var idx = -1;
+    dial.forEach(function (t, i) { if (idx < 0) { try { if (new URL(t.url).href === href) idx = i; } catch (e) {} } });
+    if (idx < 0) return;
+    editIdx = idx;
+    document.getElementById('dh').textContent = 'Schnellzugriff bearbeiten';
+    document.getElementById('dn').value = dial[idx].title; document.getElementById('du').value = dial[idx].url;
+    document.getElementById('dlg').showModal(); document.getElementById('dn').focus();
+  };
+
+  function render() {
+    var g = document.getElementById('grid'); g.textContent = '';
+    dial.forEach(function (t, i) {
+      var a = document.createElement('a'); a.className = 'tile'; a.href = t.url;
+      var ico = document.createElement('div'); ico.className = 'ico'; ico.style.background = COLORS[i % COLORS.length];
+      ico.textContent = (t.title || '?').charAt(0).toUpperCase();
+      try {
+        var img = new Image(); var o = new URL(t.url);
+        img.onload = function () { if (img.naturalWidth > 1) { ico.textContent = ''; ico.style.background = 'rgba(255,255,255,.92)'; ico.appendChild(img); } };
+        // Standard-Pfad; klappt das nicht (z. B. Pi-hole), sucht der Browser das Symbol auf der Seite selbst
+        var viaApp = function () {
+          if (!window.app) return;
+          app.call('tile:icon', t.url).then(function (d) {
+            if (!d) return;
+            var i2 = new Image(); i2.onload = function () { ico.textContent = ''; ico.style.background = 'rgba(255,255,255,.92)'; ico.appendChild(i2); };
+            i2.src = d;
+          }).catch(function () {});
+        };
+        img.onerror = viaApp;
+        img.src = o.origin + '/favicon.ico';
+      } catch (e) {}
+      var n = document.createElement('div'); n.className = 'name'; n.textContent = t.title;
+      a.addEventListener('contextmenu', function (e) { e.preventDefault(); tileMenu(i); });
+      a.append(ico, n); g.appendChild(a);
+    });
+    var add = document.createElement('div'); add.className = 'tile add';
+    add.innerHTML = '<div class="ico">+</div><div class="name">Hinzufügen</div>';
+    add.addEventListener('click', function () { editIdx = -1; document.getElementById('dh').textContent = 'Schnellzugriff hinzufügen'; document.getElementById('dn').value = ''; document.getElementById('du').value = ''; document.getElementById('dlg').showModal(); document.getElementById('dn').focus(); });
+    g.appendChild(add);
+  }
+
+  document.getElementById('dc').addEventListener('click', function () { document.getElementById('dlg').close(); });
+  document.getElementById('ds').addEventListener('click', function () {
+    var u = norm(document.getElementById('du').value); var n = document.getElementById('dn').value.trim();
+    if (!u) return;
+    try { if (!n) n = new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return; }
+    if (editIdx >= 0 && dial[editIdx]) dial[editIdx] = { title: n, url: u }; else dial.push({ title: n, url: u });
+    editIdx = -1; save(dial); render(); document.getElementById('dlg').close();
+  });
+
+  var eng = document.getElementById('engine');
+  eng.value = eng.options[0].value;
+  document.getElementById('f').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var v = document.getElementById('q').value.trim(); if (!v) return;
+    if (/^(https?:\/\/)?([\w-]+\.)+[a-z]{2,}(\/\S*)?$/i.test(v)) location.href = norm(v);
+    else location.href = eng.value + encodeURIComponent(v);
+  });
+
+  function tick() {
+    var d = new Date();
+    document.getElementById('clock').textContent = d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    document.getElementById('date').textContent = d.toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  }
+  tick(); setInterval(tick, 10000); render();
+  if (window.app) window.app.call('theme').then(function (t) {
+    var r = document.documentElement.style; r.setProperty('--c1', t.bg[0]); r.setProperty('--c2', t.bg[1]); r.setProperty('--accent', t.accent);
+  }).catch(function () {});
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+dependencies {
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+}
+android {
+    namespace 'de.raphtor.browser'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'de.raphtor.browser'
+        minSdk 26
+        targetSdk 34
+        versionCode 9
+        versionName '0.8.0'
+    }
+    def sp = new Properties()
+    def spFile = new File(System.getenv('RAPHTOR_SIGNING') ?: 'H:/Eigene Games/Werkzeuge/android/signing.properties')
+    if (spFile.exists()) spFile.withInputStream { sp.load(it) }
+    signingConfigs {
+        raphtor {
+            if (spFile.exists()) {
+                storeFile file(sp.getProperty('storeFile'))
+                storePassword sp.getProperty('storePassword')
+                keyAlias sp.getProperty('keyAlias')
+                keyPassword sp.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        debug { if (spFile.exists()) signingConfig signingConfigs.raphtor }
+        release { minifyEnabled false; if (spFile.exists()) signingConfig signingConfigs.raphtor }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = '17' }
+}
