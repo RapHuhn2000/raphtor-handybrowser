@@ -1046,18 +1046,73 @@ class MainActivity : Activity() {
         work("Abgleich mit dem PC \u2026", { msg = Sync.sync() }) { toast(msg); showEntries() }
     }
 
+    /** Code-Eingabe in 3 Bloecken zu je 4 Feldern; Bindestriche erscheinen automatisch, Gross-/Kleinschreibung und Einfuegen werden bereinigt. */
+    private fun codeInput(): Pair<View, () -> String> {
+        val boxes = ArrayList<TextView>()
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        for (g in 0 until 3) {
+            for (k in 0 until 4) {
+                val tv = TextView(this).apply {
+                    gravity = Gravity.CENTER; setTextColor(TEXT); textSize = 20f; typeface = Typeface.MONOSPACE
+                    layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) }
+                }
+                boxes.add(tv); row.addView(tv)
+            }
+            if (g < 2) row.addView(TextView(this).apply {
+                text = "–"; setTextColor(SUB); textSize = 18f; gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(12), dp(44))
+            })
+        }
+        val et = EditText(this).apply {
+            setBackgroundColor(Color.TRANSPARENT); setTextColor(Color.TRANSPARENT); isCursorVisible = false
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            imeOptions = EditorInfo.IME_ACTION_DONE
+        }
+        fun refresh() {
+            val n = et.text.toString()
+            boxes.forEachIndexed { i, b ->
+                b.text = n.getOrNull(i)?.toString() ?: ""
+                val active = et.hasFocus() && i == minOf(n.length, 11)
+                b.background = GradientDrawable().apply {
+                    setColor(0x22FFFFFF); cornerRadius = dp(8).toFloat()
+                    setStroke(if (active) dp(2) else dp(1), if (active) ACCENT_LIGHT else 0x44FFFFFF)
+                }
+            }
+        }
+        var busy = false
+        et.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable) {
+                if (busy) return
+                val n = Sync.normCode(s.toString()).take(12)
+                if (n != s.toString()) { busy = true; s.replace(0, s.length, n); busy = false }
+                et.setSelection(et.text.length)
+                refresh()
+            }
+        })
+        et.setOnFocusChangeListener { _, _ -> refresh() }
+        refresh()
+        val frame = FrameLayout(this)
+        frame.addView(row, FrameLayout.LayoutParams(-1, -2))
+        frame.addView(et, FrameLayout.LayoutParams(-1, dp(44)))
+        return frame to { Sync.normCode(et.text.toString()) }
+    }
+
     private fun showPair() {
         val old = try { Vault.syncInfo() } catch (e: Exception) { null }
         val info = TextView(this).apply { text = SYNC_HELP; setTextColor(SUB); textSize = 13f; setPadding(0, 0, 0, dp(8)) }
         val host = field("Adresse des PCs (z. B. 192.168.178.20)", false, old?.optString("host") ?: "")
         val port = field("Port", false, (old?.optInt("port") ?: Sync.DEFAULT_PORT).toString()).apply { inputType = InputType.TYPE_CLASS_NUMBER }
-        val code = field("Code (XXXX-XXXX-XXXX)").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS }
-        darkDialog().setTitle("Mit PC koppeln").setView(ScrollView(this).apply { addView(form(info, host, port, code)) })
+        val (codeView, codeText) = codeInput()
+        val codeLabel = TextView(this).apply { text = "Code vom PC (12 Zeichen)"; setTextColor(SUB); textSize = 12f; setPadding(0, dp(12), 0, dp(6)) }
+        darkDialog().setTitle("Mit PC koppeln").setView(ScrollView(this).apply { addView(form(info, host, port, codeLabel, codeView)) })
             .setPositiveButton("Koppeln") { _, _ ->
                 val p = port.text.toString().toIntOrNull()
                 if (p == null || p !in 1..65535) { toast("Ung\u00fcltiger Port"); return@setPositiveButton }
                 var name = ""
-                work("Koppeln \u2026", { name = Sync.pair(host.text.toString(), p, code.text.toString(), Build.MODEL ?: "Handy") }) {
+                work("Koppeln \u2026", { name = Sync.pair(host.text.toString(), p, codeText(), Build.MODEL ?: "Handy") }) {
                     toast("Gekoppelt mit $name"); runSync()
                 }
             }.setNegativeButton("Abbrechen") { _, _ -> showEntries() }.show()
