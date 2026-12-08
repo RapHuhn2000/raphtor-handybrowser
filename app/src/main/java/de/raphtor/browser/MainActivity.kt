@@ -1000,6 +1000,12 @@ class MainActivity : Activity() {
         val list = try { Vault.list() } catch (e: Exception) { showVault(); return }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
         lateinit var dlg: AlertDialog
+        val syncRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12)); background = flat(0x337C5CFF, 12) }
+        syncRow.addView(TextView(this).apply { text = "📶 Mit PC abgleichen"; setTextColor(TEXT); textSize = 15f; setTypeface(typeface, Typeface.BOLD) })
+        syncRow.addView(TextView(this).apply { text = syncStatus(); setTextColor(SUB); textSize = 12f })
+        syncRow.addView(TextView(this).apply { text = "Am PC den Passwortmanager entsperren, beide im selben WLAN."; setTextColor(SUB); textSize = 11f })
+        syncRow.setOnClickListener { dlg.dismiss(); showSync() }
+        box.addView(syncRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         if (list.isEmpty()) box.addView(TextView(this).apply { text = "Noch keine Einträge."; setTextColor(SUB); setPadding(dp(12), dp(12), dp(12), dp(12)) })
         for (e in list) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10)) }
@@ -1012,6 +1018,49 @@ class MainActivity : Activity() {
             .setPositiveButton("+ Neu") { _, _ -> editEntry(null) }
             .setNeutralButton("Sperren") { _, _ -> Vault.lock() }
             .setNegativeButton("Schließen", null).show()
+    }
+
+    // ---------- Abgleich mit Raphtor am PC (WLAN) ----------
+    private val SYNC_HELP = "So geht's:\n1. Am PC Raphtor \u00f6ffnen und den Passwortmanager entsperren.\n2. Dort \u201EHandy\u201C \u2192 \u201EHandy koppeln\u201C w\u00e4hlen.\n3. Handy und PC m\u00fcssen im selben WLAN sein.\n4. Adresse, Port und den 12-stelligen Code hier eingeben."
+
+    private fun syncStatus(): String {
+        val cfg = try { Vault.syncInfo() } catch (e: Exception) { null } ?: return "Nicht gekoppelt \u2013 tippen zum Koppeln"
+        val last = cfg.optLong("last")
+        val df = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+        return "Gekoppelt mit " + cfg.optString("pcName", "PC") + " \u00b7 " + (if (last > 0) "zuletzt " + df.format(java.util.Date(last)) else "noch nicht abgeglichen")
+    }
+
+    private fun showSync() {
+        if (!Vault.isUnlocked()) { showVault(); return }
+        if (Vault.syncInfo() == null) { showPair(); return }
+        menu(syncStatus(), listOf(
+            "Jetzt abgleichen" to { runSync() },
+            "Neu koppeln" to { showPair() },
+            "Kopplung aufheben (nur am Handy)" to { Vault.saveSync(null); toast("Kopplung aufgehoben"); showEntries() },
+            "So funktioniert's" to { darkDialog().setTitle("PC-Abgleich").setMessage(SYNC_HELP + "\n\nAbgeglichen wird nur, wenn du \u201EJetzt abgleichen\u201C tippst.").setPositiveButton("OK", null).show() }
+        ))
+    }
+
+    private fun runSync() {
+        var msg = ""
+        work("Abgleich mit dem PC \u2026", { msg = Sync.sync() }) { toast(msg); showEntries() }
+    }
+
+    private fun showPair() {
+        val old = try { Vault.syncInfo() } catch (e: Exception) { null }
+        val info = TextView(this).apply { text = SYNC_HELP; setTextColor(SUB); textSize = 13f; setPadding(0, 0, 0, dp(8)) }
+        val host = field("Adresse des PCs (z. B. 192.168.178.20)", false, old?.optString("host") ?: "")
+        val port = field("Port", false, (old?.optInt("port") ?: Sync.DEFAULT_PORT).toString()).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        val code = field("Code (XXXX-XXXX-XXXX)").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS }
+        darkDialog().setTitle("Mit PC koppeln").setView(ScrollView(this).apply { addView(form(info, host, port, code)) })
+            .setPositiveButton("Koppeln") { _, _ ->
+                val p = port.text.toString().toIntOrNull()
+                if (p == null || p !in 1..65535) { toast("Ung\u00fcltiger Port"); return@setPositiveButton }
+                var name = ""
+                work("Koppeln \u2026", { name = Sync.pair(host.text.toString(), p, code.text.toString(), Build.MODEL ?: "Handy") }) {
+                    toast("Gekoppelt mit $name"); runSync()
+                }
+            }.setNegativeButton("Abbrechen") { _, _ -> showEntries() }.show()
     }
 
     private fun entryActions(e: Entry) {

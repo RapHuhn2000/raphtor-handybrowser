@@ -26,6 +26,9 @@ object Vault {
     private var salt: ByteArray? = null
     private var entries: MutableList<Entry>? = null
     private var hint = ""
+    // Grabsteine (geloeschte Eintraege) und Kopplungsdaten fuer den PC-Abgleich liegen verschluesselt im Tresor
+    private var deleted = ArrayList<Pair<String, Long>>()
+    private var syncCfg: JSONObject? = null
     private var failCount = 0
     private var lockedUntil = 0L
 
@@ -74,7 +77,13 @@ object Vault {
             arr.put(JSONObject().put("id", it.id).put("site", it.site).put("user", it.user)
                 .put("pass", it.pass).put("notes", it.notes).put("updated", it.updated))
         }
-        val out = c.doFinal(JSONObject().put("entries", arr).toString().toByteArray(Charsets.UTF_8))
+        val cut = System.currentTimeMillis() - 180L * 24 * 3600 * 1000
+        deleted.removeAll { it.second < cut }
+        val del = JSONArray()
+        deleted.forEach { del.put(JSONObject().put("id", it.first).put("t", it.second)) }
+        val root = JSONObject().put("entries", arr).put("deleted", del)
+        syncCfg?.let { root.put("sync", it) }
+        val out = c.doFinal(root.toString().toByteArray(Charsets.UTF_8))
         val ct = out.copyOfRange(0, out.size - 16)
         val tag = out.copyOfRange(out.size - 16, out.size)
         val doc = JSONObject().put("v", 1).put("kdf", "scrypt").put("N", N).put("r", R).put("p", P)
@@ -124,7 +133,12 @@ object Vault {
             throw IllegalArgumentException("Falsches Master-Passwort")
         }
         val list = ArrayList<Entry>()
-        val arr = JSONObject(String(plain, Charsets.UTF_8)).getJSONArray("entries")
+        val root = JSONObject(String(plain, Charsets.UTF_8))
+        val arr = root.getJSONArray("entries")
+        val dl = ArrayList<Pair<String, Long>>()
+        root.optJSONArray("deleted")?.let { d -> for (i in 0 until d.length()) { val o = d.getJSONObject(i); dl.add(o.getString("id") to o.optLong("t")) } }
+        deleted = dl
+        syncCfg = root.optJSONObject("sync")
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
             list.add(Entry(o.optString("id", UUID.randomUUID().toString()), o.optString("site"), o.optString("user"), o.optString("pass"), o.optString("notes"), o.optLong("updated")))
@@ -133,7 +147,7 @@ object Vault {
         if (legacy) try { write() } catch (e: Exception) { /* spaeter erneut */ }
     }
 
-    fun lock() { key?.fill(0); key = null; entries = null; salt = null }
+    fun lock() { key?.fill(0); key = null; entries = null; salt = null; deleted = ArrayList(); syncCfg = null }
 
     fun list(): List<Entry> { need(); return entries!!.sortedBy { it.site.lowercase() } }
 
@@ -147,7 +161,42 @@ object Vault {
         write()
     }
 
-    fun remove(id: String) { need(); entries!!.removeAll { it.id == id }; write() }
+    fun remove(id: String) {
+        need()
+        entries!!.removeAll { it.id == id }
+        deleted.removeAll { it.first == id }
+        deleted.add(id to System.currentTimeMillis()) // Grabstein, damit der Eintrag beim Abgleich nicht wiederkommt
+        write()
+    }
+
+    // ---- PC-Abgleich: lokaler Stand, Uebernahme des zusammengefuehrten Stands, Kopplungsdaten
+    fun snapshot(): Pair<JSONArray, JSONArray> {
+        need()
+        val e = JSONArray(); val d = JSONArray()
+        entries!!.forEach { e.put(JSONObject().put("id", it.id).put("site", it.site).put("user", it.user).put("pass", it.pass).put("notes", it.notes).put("updated", it.updated)) }
+        deleted.forEach { d.put(JSONObject().put("id", it.first).put("t", it.second)) }
+        return e to d
+    }
+
+    fun count(): Int { need(); return entries!!.size }
+
+    fun applyMerged(e: JSONArray, d: JSONArray) {
+        need()
+        val list = ArrayList<Entry>()
+        for (i in 0 until e.length()) {
+            val o = e.getJSONObject(i)
+            val id = o.getString("id")
+            if (id.isEmpty() || id.length > 64) continue
+            list.add(Entry(id, o.optString("site").take(200), o.optString("user").take(200), o.optString("pass").take(500), o.optString("notes").take(2000), o.optLong("updated")))
+        }
+        val dl = ArrayList<Pair<String, Long>>()
+        for (i in 0 until d.length()) { val o = d.getJSONObject(i); dl.add(o.getString("id") to o.optLong("t")) }
+        entries = list; deleted = dl
+        write()
+    }
+
+    fun syncInfo(): JSONObject? { need(); return syncCfg?.let { JSONObject(it.toString()) } }
+    fun saveSync(cfg: JSONObject?) { need(); syncCfg = cfg; write() }
 
     private fun normSite(s: String) = s.lowercase().replace(Regex("^[a-z]+://"), "").replace(Regex("[/?#].*$"), "").replace(Regex(":\\d+$"), "").replace(Regex("^www\\."), "")
     private fun matches(site: String, host: String): Boolean { val s = normSite(site); val h = normSite(host); return s.isNotEmpty() && (h == s || h.endsWith(".$s")) }
