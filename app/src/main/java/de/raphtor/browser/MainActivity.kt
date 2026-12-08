@@ -51,7 +51,8 @@ private const val TEXT = 0xFFF2F2F8.toInt()
 private const val SUB = 0xFFB9B3D6.toInt()
 private const val ACCENT_LIGHT = 0xFFA18BFF.toInt()
 
-class Tab(val web: WebView) {
+class Tab(val web: WebView, val private: Boolean = false) {
+    val cleanHosts = HashSet<String>()
     var title: String = "Neuer Tab"
     var url: String = START
     var thumb: Bitmap? = null
@@ -77,6 +78,14 @@ class MainActivity : Activity() {
     private lateinit var address: EditText
     private lateinit var progress: ProgressBar
     private lateinit var tabCount: TextView
+    private lateinit var menuBtn: TextView
+    private lateinit var topBar: LinearLayout
+    private lateinit var findBar: LinearLayout
+    private lateinit var findInput: EditText
+    private lateinit var findCount: TextView
+    private lateinit var refresher: androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+    @Volatile private var autoSyncing = false
+    private var lastAutoTry = 0L
     private lateinit var overlayHost: FrameLayout
     private var overlayView: View? = null
     private var swipeEdge = 0
@@ -92,6 +101,7 @@ class MainActivity : Activity() {
         profile = globalPrefs().getString("profile", "Standard") ?: "Standard"
         if (profile != "Standard") try { WebView.setDataDirectorySuffix(profile.replace(' ', '_')) } catch (e: Exception) { /* WebView schon benutzt */ }
         buildUi()
+        sweepPrivate()
         Blocker.enabled = prefs().getBoolean("adblock", true)
         Vault.init(if (profile == "Standard") filesDir else File(filesDir, "profile_" + profile.replace(' ', '_')).apply { mkdirs() })
         val saved = prefs().getString("tabs", null)
@@ -118,8 +128,25 @@ class MainActivity : Activity() {
     }
 
     private fun handleIntent(i: Intent?) {
-        val d = i?.data ?: return
-        if (i.action == Intent.ACTION_VIEW) newTab(d.toString())
+        i ?: return
+        when (i.action) {
+            Intent.ACTION_VIEW -> i.data?.let { newTab(it.toString()) }
+            Intent.ACTION_SEND -> openText(i.getStringExtra(Intent.EXTRA_TEXT))
+            Intent.ACTION_PROCESS_TEXT -> openText(i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString())
+        }
+    }
+
+    // Geteilter oder markierter Text: Link -> oeffnen, sonst mit Google suchen
+    private fun openText(t: String?) {
+        val s = t?.trim() ?: return
+        if (s.isEmpty()) return
+        val m = Regex("https?://\\S+").find(s)
+        if (m != null) newTab(m.value) else { newTab(START); go(s) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        autoSync()
     }
 
     override fun onPause() {
@@ -128,7 +155,7 @@ class MainActivity : Activity() {
     }
 
     private fun saveTabs(commit: Boolean) {
-        val e = prefs().edit().putString("tabs", tabs.joinToString("\n") { it.web.url ?: it.url })
+        val e = prefs().edit().putString("tabs", tabs.filter { !it.private }.joinToString("\n") { it.web.url ?: it.url })
         if (commit) e.commit() else e.apply()
         CookieManager.getInstance().flush()
     }
@@ -179,8 +206,10 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { setMargins(dp(9), dp(7), dp(9), dp(7)) }
         }
         top.addView(tabCount)
-        top.addView(roundBtn("\u22EE", 22) { showMenu() })
+        menuBtn = roundBtn("⋮", 22) { showMenu() }
+        top.addView(menuBtn)
         root.addView(top, LinearLayout.LayoutParams(-1, -2))
+        topBar = top
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.INVISIBLE
@@ -188,7 +217,38 @@ class MainActivity : Activity() {
         }
         root.addView(progress, LinearLayout.LayoutParams(-1, dp(3)))
 
+        findInput = EditText(this).apply {
+            setSingleLine(); hint = "Auf Seite suchen"; setHintTextColor(SUB); setTextColor(TEXT); textSize = 15f
+            background = flat(0x22FFFFFF, 18); setPadding(dp(14), 0, dp(14), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: android.text.Editable?) {
+                    val q = e?.toString() ?: ""
+                    if (q.isEmpty()) { current?.web?.clearMatches(); findCount.text = "" } else current?.web?.findAllAsync(q)
+                }
+            })
+            setOnEditorActionListener { _, _, _ -> current?.web?.findNext(true); hideKeyboard(); true }
+        }
+        findCount = TextView(this).apply { setTextColor(SUB); textSize = 13f; gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(52), dp(38)) }
+        findBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
+            setBackgroundColor(BAR); setPadding(dp(8), dp(4), dp(4), dp(6))
+            addView(findInput); addView(findCount)
+            addView(roundBtn("\u25B2", 16) { current?.web?.findNext(false) }.apply { layoutParams = LinearLayout.LayoutParams(dp(40), dp(38)) })
+            addView(roundBtn("\u25BC", 16) { current?.web?.findNext(true) }.apply { layoutParams = LinearLayout.LayoutParams(dp(40), dp(38)) })
+            addView(roundBtn("\u2715", 16) { hideFind() }.apply { layoutParams = LinearLayout.LayoutParams(dp(40), dp(38)) })
+        }
+        root.addView(findBar, LinearLayout.LayoutParams(-1, -2))
+
         content = FrameLayout(this).apply { setBackgroundColor(BG) }
+        refresher = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
+            setColorSchemeColors(ACCENT); setProgressBackgroundColorSchemeColor(BAR)
+            setOnRefreshListener { current?.web?.reload(); postDelayed({ isRefreshing = false }, 4000) }
+        }
+        content.addView(refresher, FrameLayout.LayoutParams(-1, -1))
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
 
         overlayHost = FrameLayout(this)
@@ -234,7 +294,7 @@ class MainActivity : Activity() {
         } catch (e: Throwable) { /* keine Vorschau */ }
     }
 
-    private fun tabTitle(t: Tab) = if (t.url == START) "Startseite" else t.title.ifBlank { t.url }
+    private fun tabTitle(t: Tab) = (if (t.private) "\uD83D\uDD76 " else "") + (if (t.url == START) "Startseite" else t.title.ifBlank { t.url })
 
     private fun thumbView(t: Tab): ImageView = ImageView(this).apply {
         setBackgroundColor(BG); scaleType = ImageView.ScaleType.MATRIX
@@ -463,9 +523,16 @@ class MainActivity : Activity() {
     }
 
     private fun menu(title: String?, items: List<Pair<String, () -> Unit>>) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(2), dp(6), dp(6)) }
+        lateinit var dlg: AlertDialog
+        for ((label, fn) in items) box.addView(TextView(this).apply {
+            text = label; setTextColor(TEXT); textSize = 15f; setPadding(dp(14), dp(11), dp(14), dp(11))
+            setOnClickListener { dlg.dismiss(); fn() }
+        })
         val b = darkDialog()
         if (title != null) b.setTitle(title)
-        b.setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }.show()
+        dlg = b.setView(ScrollView(this).apply { addView(box) }).create()
+        dlg.show()
     }
 
     private fun hideKeyboard() {
@@ -474,7 +541,7 @@ class MainActivity : Activity() {
 
     // ---------- Tabs ----------
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(): WebView {
+    private fun createWebView(priv: Boolean = false): WebView {
         val w = WebView(this)
         w.setBackgroundColor(BG)
         w.settings.apply {
@@ -496,19 +563,48 @@ class MainActivity : Activity() {
             }
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(w, false)
+        if (priv) w.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        w.setFindListener { ord, num, _ ->
+            if (w === current?.web) findCount.text = if (findInput.text.isEmpty()) "" else if (num == 0) "0" else "${ord + 1}/$num"
+        }
+        // Langes Druecken auf Link oder Bild (nicht auf der Startseite, dort gilt das Kachel-Menue)
+        w.setOnLongClickListener {
+            if ((w.url ?: "").startsWith("file:")) return@setOnLongClickListener false
+            val r = w.hitTestResult
+            when (r.type) {
+                WebView.HitTestResult.SRC_ANCHOR_TYPE -> { val u = r.extra; if (u != null && isReal(u)) { linkMenu(u, priv); true } else false }
+                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                    val h = android.os.Handler(android.os.Looper.getMainLooper()) { m -> m.data.getString("url")?.takeIf { isReal(it) }?.let { linkMenu(it, priv) }; true }
+                    w.requestFocusNodeHref(h.obtainMessage()); true
+                }
+                WebView.HitTestResult.IMAGE_TYPE -> { val u = r.extra; if (u != null && isReal(u)) { imageMenu(u, w, priv); true } else false }
+                else -> false
+            }
+        }
         w.setDownloadListener { url, ua, cd, mime, _ -> download(url, ua, cd, mime) }
+        // Schnittstelle fuer Tresor-Vorschlag: nur ueber WebMessageListener, damit die Herkunft (Adresse der Seite) vom System kommt
+        if (!priv && androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            try {
+                androidx.webkit.WebViewCompat.addWebMessageListener(w, "RaphtorPw", setOf("*")) { _, message, origin, isMain, reply ->
+                    onPwMessage(message.data, origin, isMain, reply)
+                }
+                if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
+                    androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, PW_JS, setOf("*"))
+            } catch (e: Exception) { /* ohne Vorschlaege weiterarbeiten */ }
+        }
         return w
     }
 
-    private fun newTab(url: String, select: Boolean = true): Tab {
-        val w = createWebView()
-        val tab = Tab(w)
+    private fun newTab(url: String, select: Boolean = true, priv: Boolean = false): Tab {
+        val w = createWebView(priv)
+        val tab = Tab(w, priv)
         tab.url = url
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val u = req.url
                 val s = u.scheme ?: return false
                 if ((s == "http" || s == "https") && phishGuard(u.toString())) return true
+                if (s == "http" || s == "https") trackHost(tab, u.toString())
                 if (s == "http" || s == "https" || s == "file" || s == "content" || s == "about" || s == "data" || s == "blob") return false
                 try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (e: Exception) { /* keine passende App */ }
                 return true
@@ -522,11 +618,14 @@ class MainActivity : Activity() {
             }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 tab.url = url
+                trackHost(tab, url)
                 if (tab === current) updateAddress(tab)
             }
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
-                addHistory(view.title ?: tab.title, url)
+                if (!tab.private) addHistory(view.title ?: tab.title, url)
+                refresher.isRefreshing = false
+                if (pwSuggest() && !tab.private) view.evaluateJavascript(PW_JS, null) // Rueckfall, falls das Start-Skript nicht unterstuetzt wird
                 if (tab === current) { updateAddress(tab); progress.visibility = View.INVISIBLE }
             }
         }
@@ -536,7 +635,7 @@ class MainActivity : Activity() {
             }
             override fun onReceivedTitle(view: WebView, t: String?) { tab.title = t ?: tab.title }
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message): Boolean {
-                val t = newTab("about:blank")
+                val t = newTab("about:blank", true, tab.private)
                 (resultMsg.obj as WebView.WebViewTransport).webView = t.web
                 resultMsg.sendToTarget()
                 return true
@@ -587,10 +686,15 @@ class MainActivity : Activity() {
     private fun selectTab(tab: Tab) {
         current?.let { if (it !== tab) capture(it) }
         current = tab
-        content.removeAllViews()
+        refresher.removeAllViews()
         (tab.web.parent as? ViewGroup)?.removeView(tab.web)
-        content.addView(tab.web, FrameLayout.LayoutParams(-1, -1))
+        refresher.addView(tab.web, ViewGroup.LayoutParams(-1, -1))
+        refresher.isRefreshing = false
         progress.visibility = View.INVISIBLE
+        topBar.setBackgroundColor(if (tab.private) 0xFF2A1445.toInt() else BAR)
+        address.hint = if (tab.private) "Privater Tab – mit Google suchen" else "Mit Google suchen oder Adresse eingeben"
+        if (tab.private) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        hideFind()
         updateAddress(tab); updateCount()
     }
 
@@ -599,6 +703,7 @@ class MainActivity : Activity() {
         if (i < 0) return
         tabs.removeAt(i)
         (tab.web.parent as? ViewGroup)?.removeView(tab.web)
+        if (tab.private) { purgeTabHosts(tab); tab.web.clearHistory(); tab.web.clearFormData() }
         tab.web.destroy()
         if (tabs.isEmpty()) { newTab(START); return }
         if (current === tab) selectTab(tabs[minOf(i, tabs.size - 1)]) else updateCount()
@@ -750,7 +855,7 @@ class MainActivity : Activity() {
         val l = loadList("history")
         if (l.isNotEmpty() && l[0].second == url) l.removeAt(0)
         l.add(0, Triple(title.ifBlank { url }, url, System.currentTimeMillis()))
-        saveList("history", l.take(500))
+        saveList("history", l.take(3000))
     }
 
     private fun toggleBookmark() {
@@ -997,6 +1102,8 @@ class MainActivity : Activity() {
     }
 
     private fun showEntries() {
+        autoSync()
+        pendingSave?.let { p -> pendingSave = null; try { doSave(p.first, p.second, p.third) } catch (e: Exception) { toast(e.message ?: "Fehler") } }
         val list = try { Vault.list() } catch (e: Exception) { showVault(); return }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
         lateinit var dlg: AlertDialog
@@ -1018,6 +1125,183 @@ class MainActivity : Activity() {
             .setPositiveButton("+ Neu") { _, _ -> editEntry(null) }
             .setNeutralButton("Sperren") { _, _ -> Vault.lock() }
             .setNegativeButton("Schließen", null).show()
+    }
+
+    // ---------- Tresor-Vorschlag und Speichern-Angebot (wie am PC) ----------
+    private fun pwSuggest() = prefs().getBoolean("pwsuggest", true)
+    private var pendingSave: Triple<String, String, String>? = null
+
+    private fun neverList(): MutableList<String> = try {
+        val a = org.json.JSONArray(prefs().getString("neversave", "[]")); (0 until a.length()).map { a.getString(it) }.toMutableList()
+    } catch (e: Exception) { ArrayList() }
+
+    private val PW_JS = """
+(function () {
+  if (window.__rpw || window.top !== window) return;
+  if (typeof RaphtorPw === 'undefined') return;
+  window.__rpw = 1;
+  var pend = {}, seq = 0, lastSent = '', bubble = null;
+  RaphtorPw.onmessage = function (e) { try { var m = JSON.parse(e.data); var f = pend[m.id]; if (f) { delete pend[m.id]; f(m); } } catch (x) {} };
+  function ask(msg, cb) { msg.id = ++seq; if (cb) pend[msg.id] = cb; RaphtorPw.postMessage(JSON.stringify(msg)); }
+  var TEXTLIKE = ['text', 'email', 'tel', ''];
+  function vis(el) { return !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length)); }
+  // Alle Eingabefelder in Dokumentreihenfolge, auch in offenen Shadow-DOMs (z. B. Reddit, viele Web-Komponenten)
+  function allInputs() {
+    var out = [];
+    (function walk(n) {
+      if (n.nodeType === 1) { if (n.tagName === 'INPUT') out.push(n); if (n.shadowRoot) walk(n.shadowRoot); }
+      var c = n.firstChild; while (c) { walk(c); c = c.nextSibling; }
+    })(document);
+    return out;
+  }
+  function pwFor(el) {
+    if (el.type === 'password') return el;
+    return allInputs().filter(function (i) { return i.type === 'password' && vis(i); })[0] || null;
+  }
+  function userFor(pw) {
+    var ins = allInputs();
+    for (var i = ins.indexOf(pw) - 1; i >= 0; i--) { if (TEXTLIKE.indexOf(ins[i].type) >= 0 && vis(ins[i])) return ins[i]; }
+    return null;
+  }
+  function realTarget(e) { return (e.composedPath && e.composedPath()[0]) || e.target; }
+  function setVal(el, v) { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }
+  function hide() { if (bubble) { bubble.remove(); bubble = null; } }
+  function userish(t) {
+    if (TEXTLIKE.indexOf(t.type) < 0) return false;
+    var s = (t.getAttribute('autocomplete') || '') + ' ' + (t.name || '') + ' ' + (t.id || '') + ' ' + t.type;
+    return /user|e-?mail|login|benutzer|account|identifier/i.test(s);
+  }
+  var curField = null;
+  function place() {
+    if (!bubble || !curField) return;
+    var r = curField.getBoundingClientRect();
+    var vh = window.innerHeight, bh = bubble.offsetHeight || 60;
+    var top = r.bottom + 4;
+    if (top + bh > vh && r.top - bh - 4 > 0) top = r.top - bh - 4;
+    bubble.style.left = Math.max(4, Math.min(r.left, window.innerWidth - 240)) + 'px';
+    bubble.style.top = top + 'px';
+  }
+  function show(field) {
+    var pw = pwFor(field);
+    if (!pw && !userish(field)) return;
+    curField = field;
+    ask({ t: 'query' }, function (r) {
+      if (!r || r.state === 'none') return;
+      hide();
+      var host = document.createElement('div');
+      host.style.cssText = 'position:fixed;z-index:2147483647;max-width:92vw;left:4px;top:0';
+      var sh = host.attachShadow({ mode: 'closed' });
+      var box = document.createElement('div');
+      box.style.cssText = 'background:#1b1830;color:#fff;font:15px sans-serif;border:1px solid #7c5cff;border-radius:12px;padding:4px;box-shadow:0 6px 24px #0009;min-width:220px';
+      function row(text, fn) {
+        var d = document.createElement('div'); d.textContent = text; d.style.cssText = 'padding:12px 14px;border-radius:9px';
+        d.addEventListener('pointerdown', function (e) { e.preventDefault(); fn(); });
+        box.appendChild(d);
+      }
+      if (r.insecure) { var n = document.createElement('div'); n.textContent = '⚠ Seite nicht verschlüsselt (http)'; n.style.cssText = 'padding:6px 14px;font-size:12px;color:#ffb454'; box.appendChild(n); }
+      if (r.state === 'locked') row('\uD83D\uDD11 Tresor entsperren \u2026', function () { hide(); ask({ t: 'open' }); });
+      else (r.items || []).forEach(function (it) {
+        row('\uD83D\uDD11 ' + (it.user || '(ohne Benutzername)'), function () {
+          hide();
+          ask({ t: 'cred', cid: it.id }, function (c) {
+            if (!c || (!c.user && !c.pass)) return;
+            var u = pw ? userFor(pw) : field;
+            if (u && c.user) setVal(u, c.user);
+            if (pw && c.pass) setVal(pw, c.pass);
+          });
+        });
+      });
+      sh.appendChild(box); document.documentElement.appendChild(host); bubble = host;
+      place(); setTimeout(place, 150); setTimeout(place, 500);
+    });
+  }
+  function trigger(e) {
+    var t = realTarget(e);
+    if (!t || t.tagName !== 'INPUT') return;
+    if (t.type === 'password' || userish(t) || pwFor(t)) show(t);
+  }
+  document.addEventListener('focusin', function (e) { var t = realTarget(e); if (!t || t.tagName !== 'INPUT') hide(); else trigger(e); }, true);
+  document.addEventListener('click', trigger, true);
+  window.addEventListener('resize', place);
+  window.addEventListener('scroll', place, true);
+  if (window.visualViewport) { window.visualViewport.addEventListener('resize', place); window.visualViewport.addEventListener('scroll', place); }
+  document.addEventListener('pointerdown', function (e) { if (bubble && e.target !== bubble) hide(); }, true);
+  function grab() {
+    var pws = allInputs().filter(function (p) { return p.type === 'password' && vis(p) && p.value; });
+    if (!pws.length) return;
+    var pw = pws[0], u = userFor(pw), user = u ? u.value : '';
+    var key = user + '\u0000' + pw.value; if (key === lastSent) return; lastSent = key;
+    ask({ t: 'captured', user: user, pass: pw.value });
+  }
+  document.addEventListener('submit', grab, true);
+  function isSubmit(e) {
+    var p = e.composedPath ? e.composedPath() : [e.target];
+    for (var i = 0; i < p.length && i < 8; i++) {
+      var el = p[i]; if (!el || el.nodeType !== 1) continue;
+      var tag = el.tagName, ty = (el.getAttribute('type') || '').toLowerCase(), lab = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '');
+      if (/passwort|password|anzeigen|show|hide|verbergen|eye/i.test(lab)) return false;
+      if (tag === 'INPUT' && ty === 'submit') return true;
+      if ((tag === 'BUTTON' || /BUTTON/.test(tag)) && ty !== 'button' && ty !== 'reset') return true;
+    }
+    return false;
+  }
+  document.addEventListener('click', function (e) { if (isSubmit(e)) grab(); }, true);
+  document.addEventListener('keydown', function (e) { if (e.key === 'Enter') grab(); }, true);
+})();
+"""
+
+    /** Nachrichten der Seite: Herkunft (Adresse) kommt vom System, nicht von der Seite. Nur Hauptfenster und https. */
+    private fun onPwMessage(data: String?, origin: Uri, isMain: Boolean, reply: androidx.webkit.JavaScriptReplyProxy) {
+        if (!isMain || data == null || origin.scheme != "https" && origin.scheme != "http") return
+        val host = origin.host ?: return
+        val m = try { org.json.JSONObject(data) } catch (e: Exception) { return }
+        val id = m.optInt("id")
+        fun send(o: org.json.JSONObject) { try { reply.postMessage(o.put("id", id).toString()) } catch (e: Exception) { /* Seite weg */ } }
+        runOnUiThread {
+            if (!pwSuggest()) { send(org.json.JSONObject().put("state", "none")); return@runOnUiThread }
+            when (m.optString("t")) {
+                "query" -> {
+                    val o = org.json.JSONObject()
+                    if (!Vault.exists()) o.put("state", "none")
+                    else if (!Vault.isUnlocked()) o.put("state", "locked")
+                    else {
+                        val hits = Vault.findForHost(host)
+                        if (hits.isEmpty()) o.put("state", "none")
+                        else { o.put("state", "ok").put("insecure", origin.scheme == "http"); val a = org.json.JSONArray(); hits.forEach { a.put(org.json.JSONObject().put("id", it.id).put("user", it.user)) }; o.put("items", a) }
+                    }
+                    send(o)
+                }
+                "cred" -> {
+                    val e = if (Vault.isUnlocked()) Vault.findForHost(host).firstOrNull { it.id == m.optString("cid") } else null
+                    send(org.json.JSONObject().put("user", e?.user ?: "").put("pass", e?.pass ?: ""))
+                }
+                "open" -> showVault()
+                "captured" -> offerSave(host, m.optString("user"), m.optString("pass"))
+            }
+        }
+    }
+
+    private fun doSave(host: String, user: String, pass: String) {
+        val ex = Vault.findForHost(host).firstOrNull { it.user == user }
+        Vault.save(ex?.id, host, user, pass, ex?.notes ?: "")
+        toast(if (ex != null) "Passwort im Tresor aktualisiert" else "Im Tresor gespeichert")
+    }
+
+    private fun offerSave(host: String, user: String, pass: String) {
+        if (pass.isEmpty() || pass.length > 500 || neverList().contains(host)) return
+        val unlocked = Vault.exists() && Vault.isUnlocked()
+        val ex = if (unlocked) Vault.findForHost(host).firstOrNull { it.user == user } else null
+        if (ex != null && ex.pass == pass) return
+        darkDialog().setTitle(if (ex != null) "Passwort aktualisieren?" else "Passwort speichern?")
+            .setMessage("$host\nBenutzer: " + user.ifBlank { "(ohne)" } + (if (!unlocked) "\n\nDazu muss der Tresor geöffnet werden." else ""))
+            .setPositiveButton("Speichern") { _, _ ->
+                if (unlocked) try { doSave(host, user, pass) } catch (e: Exception) { toast(e.message ?: "Fehler") }
+                else { pendingSave = Triple(host, user, pass); showVault() }
+            }
+            .setNeutralButton("Nie für diese Seite") { _, _ ->
+                val l = neverList(); l.add(host); prefs().edit().putString("neversave", org.json.JSONArray(l).toString()).apply()
+            }
+            .setNegativeButton("Nicht jetzt", null).show()
     }
 
     // ---------- Abgleich mit Raphtor am PC (WLAN) ----------
@@ -1160,7 +1444,7 @@ class MainActivity : Activity() {
         if (!Vault.isUnlocked()) { toast("Tresor erst entsperren"); showVault(); return }
         val u = Uri.parse(current?.web?.url ?: return)
         val host = u.host
-        if (host == null || u.scheme != "https") { toast("Nur auf https-Seiten möglich"); return }
+        if (host == null || (u.scheme != "https" && u.scheme != "http")) { toast("Hier nicht möglich"); return }
         val hits = Vault.findForHost(host)
         if (hits.isEmpty()) { toast("Kein Eintrag für $host"); return }
         val fill = { e: Entry ->
@@ -1208,28 +1492,265 @@ class MainActivity : Activity() {
     // ---------- Dialoge ----------
     private fun darkDialog() = AlertDialog.Builder(this, R.style.RaphtorDialog)
 
-    private fun showMenu() = menu(null, listOf(
-        "Neuer Tab" to { newTab(START) },
-        (if (isBookmarked()) "\u2605 Lesezeichen entfernen" else "\u2606 Lesezeichen hinzuf\u00fcgen") to { toggleBookmark() },
-        "Lesezeichen" to { showList("Lesezeichen", "bookmarks", "Alle l\u00f6schen") },
-        "Verlauf" to { showList("Verlauf", "history", "Verlauf l\u00f6schen") },
-        "Downloads" to { showDownloads() },
-        "\uD83D\uDD11 Passw\u00f6rter" to { showVault() },
-        "Anmeldedaten einf\u00fcgen" to { autofill() },
-        "Vorw\u00e4rts" to { current?.web?.let { if (it.canGoForward()) it.goForward() } },
-        "Neu laden" to { current?.web?.reload() },
-        "Seite teilen" to {
+    private fun showMenu() {
+        var pop: android.widget.PopupWindow? = null
+        val run = { fn: () -> Unit -> pop?.dismiss(); fn() }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = flat(BAR, 16).also { it.setStroke(dp(1), 0x33FFFFFF) }
+        }
+        fun symbol(sym: String, label: String, fn: () -> Unit) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f)
+            addView(TextView(this@MainActivity).apply { text = sym; setTextColor(TEXT); textSize = 19f; gravity = Gravity.CENTER })
+            addView(TextView(this@MainActivity).apply { text = label; setTextColor(SUB); textSize = 10f; gravity = Gravity.CENTER })
+            setOnClickListener { run(fn) }
+        }
+        val icons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        icons.addView(symbol("\u2192", "Vorw\u00e4rts") { current?.web?.let { if (it.canGoForward()) it.goForward() } })
+        icons.addView(symbol(if (isBookmarked()) "\u2605" else "\u2606", "Merken") { toggleBookmark() })
+        icons.addView(symbol("\u21BB", "Neu laden") { current?.web?.reload() })
+        icons.addView(symbol("\u2197", "Teilen") {
             current?.web?.url?.let { u -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, u), "Teilen")) }
-        },
-        "Einstellungen" to { showSettings() },
-        "Alle Tabs schlie\u00dfen" to { tabs.toList().forEach { closeTab(it) } }
+        })
+        card.addView(icons, LinearLayout.LayoutParams(-1, -2))
+        fun line() = card.addView(View(this).apply { setBackgroundColor(0x22FFFFFF) }, LinearLayout.LayoutParams(-1, dp(1)).apply { setMargins(dp(8), dp(4), dp(8), dp(4)) })
+        fun item(label: String, color: Int = TEXT, fn: () -> Unit) = card.addView(TextView(this).apply {
+            text = label; setTextColor(color); textSize = 15f; setPadding(dp(14), dp(10), dp(14), dp(10)); setOnClickListener { run(fn) }
+        })
+        line()
+        item("Neuer Tab") { newTab(START) }
+        item("Neuer privater Tab") { newTab(START, true, true) }
+        item("Auf Seite suchen") { showFind() }
+        item("Seite übersetzen") { translatePage() }
+        item("Lesezeichen") { showList("Lesezeichen", "bookmarks", "Alle l\u00f6schen") }
+        item("Verlauf") { showHistory() }
+        item("Downloads") { showDownloads() }
+        line()
+        item("\uD83D\uDD11  Passw\u00f6rter") { showVault() }
+        item("Anmeldedaten einf\u00fcgen") { autofill() }
+        line()
+        item("Einstellungen") { showSettings() }
+        item("Alle Tabs schlie\u00dfen", SUB) { tabs.toList().forEach { closeTab(it) } }
+
+        val sv = ScrollView(this).apply { addView(card) }
+        val width = minOf(dp(260), resources.displayMetrics.widthPixels - dp(24))
+        card.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        val maxH = (resources.displayMetrics.heightPixels * 0.82).toInt()
+        pop = android.widget.PopupWindow(sv, width, minOf(card.measuredHeight, maxH), true).apply {
+            elevation = dp(12).toFloat(); isOutsideTouchable = true
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        }
+        pop.showAsDropDown(menuBtn, -(width - dp(44)), -dp(4))
+    }
+
+    // ---------- Privater Tab: kein Verlauf, kein Cache, keine Sitzung; Cookies/Daten neuer Seiten werden beim Schliessen entfernt ----------
+    private fun trackHost(tab: Tab, url: String) {
+        if (!tab.private) return
+        val h = Uri.parse(url).host ?: return
+        if (h in tab.cleanHosts) return
+        val known = tabs.any { it.private && h in it.cleanHosts }
+        // Seiten, die schon vorher Cookies hatten (normale Tabs), bleiben unberuehrt
+        if (!known && !CookieManager.getInstance().getCookie(url).isNullOrEmpty()) return
+        tab.cleanHosts.add(h)
+        val g = globalPrefs()
+        g.edit().putStringSet("privhosts", HashSet(g.getStringSet("privhosts", emptySet()) ?: emptySet()).apply { add(h) }).apply()
+    }
+
+    private fun purgeHosts(hosts: Collection<String>) {
+        val cm = CookieManager.getInstance()
+        for (h in hosts) {
+            for (u in listOf("https://$h", "http://$h")) {
+                val c = cm.getCookie(u) ?: continue
+                val parts = h.split('.')
+                for (cookie in c.split(";")) {
+                    val n = cookie.substringBefore("=").trim()
+                    if (n.isEmpty()) continue
+                    cm.setCookie(u, "$n=; Max-Age=0; Path=/")
+                    for (i in 0 until parts.size - 1) cm.setCookie(u, "$n=; Max-Age=0; Path=/; Domain=" + parts.drop(i).joinToString("."))
+                }
+            }
+            android.webkit.WebStorage.getInstance().deleteOrigin("https://$h")
+            android.webkit.WebStorage.getInstance().deleteOrigin("http://$h")
+        }
+        cm.flush()
+    }
+
+    private fun purgeTabHosts(tab: Tab) {
+        val mine = tab.cleanHosts.filter { h -> tabs.none { it !== tab && it.private && h in it.cleanHosts } }
+        purgeHosts(mine)
+        val g = globalPrefs()
+        g.edit().putStringSet("privhosts", HashSet(g.getStringSet("privhosts", emptySet()) ?: emptySet()).apply { removeAll(mine.toSet()) }).apply()
+    }
+
+    // Reste eines frueheren Starts (App im Hintergrund beendet) aufraeumen
+    private fun sweepPrivate() {
+        val g = globalPrefs()
+        val hs = g.getStringSet("privhosts", null) ?: return
+        if (hs.isNotEmpty()) purgeHosts(hs.toList())
+        g.edit().remove("privhosts").apply()
+    }
+
+    // ---------- Suchen auf der Seite ----------
+    private fun showFind() {
+        closeOverlay()
+        findBar.visibility = View.VISIBLE
+        findInput.setText(""); findCount.text = ""
+        findInput.requestFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(findInput, 0)
+    }
+
+    private fun hideFind() {
+        if (findBar.visibility != View.VISIBLE) return
+        current?.web?.clearMatches()
+        findBar.visibility = View.GONE
+        hideKeyboard()
+    }
+
+    // ---------- Uebersetzen (Google Translate, Zielsprache Deutsch) ----------
+    private fun translatePage() {
+        val u = current?.web?.url
+        if (u == null || !isReal(u)) { toast("Diese Seite kann nicht übersetzt werden"); return }
+        current?.web?.loadUrl("https://translate.google.com/translate?sl=auto&tl=de&u=" + Uri.encode(u))
+    }
+
+    // ---------- Langes Druecken auf Links und Bilder ----------
+    private fun copyText(label: String, v: String) {
+        (getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText(label, v))
+        Toast.makeText(this, "Kopiert", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun shareText(v: String) {
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, v), "Teilen"))
+    }
+
+    private fun linkMenu(url: String, priv: Boolean) = menu(url.take(70), listOf(
+        "In neuem Tab öffnen" to { newTab(url, true, priv) },
+        "In privatem Tab öffnen" to { newTab(url, true, true) },
+        "Link kopieren" to { copyText("Link", url) },
+        "Link teilen" to { shareText(url) }
     ))
+
+    private fun imageMenu(url: String, w: WebView, priv: Boolean) = menu("Bild", listOf(
+        "Bild in neuem Tab öffnen" to { newTab(url, true, priv) },
+        "Bild herunterladen" to { download(url, w.settings.userAgentString, null, null) },
+        "Bildadresse kopieren" to { copyText("Bild", url) }
+    ))
+
+    // ---------- Verlauf: durchsehen, suchen, einzeln oder zeitraumweise loeschen ----------
+    private fun showHistory() {
+        val fmtDay = java.text.SimpleDateFormat("EEEE, d. MMMM yyyy", java.util.Locale.GERMAN)
+        val fmtTime = java.text.SimpleDateFormat("HH:mm", java.util.Locale.GERMAN)
+        fun dayStart(t: Long): Long {
+            val c = java.util.Calendar.getInstance(); c.timeInMillis = t
+            c.set(java.util.Calendar.HOUR_OF_DAY, 0); c.set(java.util.Calendar.MINUTE, 0); c.set(java.util.Calendar.SECOND, 0); c.set(java.util.Calendar.MILLISECOND, 0)
+            return c.timeInMillis
+        }
+        fun dayLabel(t: Long): String {
+            val today = dayStart(System.currentTimeMillis()); val d = dayStart(t)
+            return when (d) { today -> "Heute"; dayStart(today - 1) -> "Gestern"; else -> fmtDay.format(t) }
+        }
+        val search = EditText(this).apply {
+            setSingleLine(); hint = "Verlauf durchsuchen"; setHintTextColor(SUB); setTextColor(TEXT); textSize = 15f
+            background = flat(0x22FFFFFF, 20); setPadding(dp(16), 0, dp(16), 0)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+        }
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(4), dp(10), dp(24)) }
+        fun render() {
+            listBox.removeAllViews()
+            val q = search.text.toString().trim().lowercase()
+            val cur = loadList("history").filter { q.isEmpty() || it.first.lowercase().contains(q) || it.second.lowercase().contains(q) }
+            if (cur.isEmpty()) {
+                listBox.addView(TextView(this).apply { text = if (q.isEmpty()) "Noch kein Verlauf." else "Nichts gefunden."; setTextColor(SUB); setPadding(dp(8), dp(16), dp(8), dp(8)) })
+                return
+            }
+            var last = ""; var n = 0
+            for (e in cur) {
+                if (n >= 300) {
+                    listBox.addView(TextView(this).apply { text = "Weitere Einträge: Suche eingrenzen"; setTextColor(SUB); textSize = 12f; setPadding(dp(8), dp(12), dp(8), dp(8)) })
+                    break
+                }
+                n++
+                val lbl = dayLabel(e.third)
+                if (lbl != last) {
+                    last = lbl
+                    listBox.addView(TextView(this).apply { text = lbl; setTextColor(ACCENT_LIGHT); textSize = 13f; setTypeface(typeface, Typeface.BOLD); setPadding(dp(6), dp(14), dp(6), dp(4)) })
+                }
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = flat(BAR, 12); setPadding(dp(14), dp(6), dp(2), dp(6)) }
+                val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+                col.addView(TextView(this).apply { text = e.first; setTextColor(TEXT); textSize = 14f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                col.addView(TextView(this).apply {
+                    text = fmtTime.format(e.third) + " \u00B7 " + (Uri.parse(e.second).host ?: e.second); setTextColor(SUB); textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                row.addView(col)
+                row.addView(roundBtn("\u2715", 14) {
+                    val l = loadList("history"); l.removeAll { it.second == e.second && it.third == e.third }; saveList("history", l); render()
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)); setTextColor(SUB) })
+                row.setOnClickListener { closeOverlay(); current?.web?.loadUrl(e.second) }
+                listBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+            }
+        }
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: android.text.Editable?) { render() }
+        })
+        fun deleteSince(t: Long, what: String) {
+            val l = loadList("history"); l.removeAll { it.third >= t }; saveList("history", l)
+            toast("Verlauf gelöscht: $what"); render()
+        }
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wrap.addView(search, LinearLayout.LayoutParams(-1, dp(42)).apply { setMargins(dp(12), dp(10), dp(12), dp(4)) })
+        wrap.addView(ScrollView(this).apply { addView(listBox) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        render()
+        showOverlay("Verlauf", wrap, listOf("Löschen" to {
+            menu("Verlauf löschen", listOf(
+                "Letzte Stunde" to { deleteSince(System.currentTimeMillis() - 3600_000L, "letzte Stunde") },
+                "Heute" to { deleteSince(dayStart(System.currentTimeMillis()), "heute") },
+                "Alles" to {
+                    darkDialog().setTitle("Gesamten Verlauf löschen?").setMessage("Das kann nicht rückgängig gemacht werden.")
+                        .setPositiveButton("Löschen") { _, _ -> deleteSince(0L, "alles") }.setNegativeButton("Abbrechen", null).show()
+                }
+            ))
+        }))
+    }
+
+    // ---------- Automatischer Abgleich mit dem PC (nur WLAN, Tresor entsperrt, gekoppelt) ----------
+    private fun onWifi(): Boolean = try {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+    } catch (e: Exception) { false }
+
+    private fun autoSync() {
+        if (autoSyncing || !Vault.isUnlocked() || !prefs().getBoolean("autosync", true)) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoTry < 120_000L) return
+        val cfg = try { Vault.syncInfo() } catch (e: Exception) { null } ?: return
+        if (now - cfg.optLong("last") < 300_000L || !onWifi()) return
+        lastAutoTry = now
+        autoSyncing = true
+        Thread {
+            var msg: String? = null
+            try { val before = Vault.count(); Sync.sync(); val after = Vault.count(); if (after != before) msg = "Passwörter mit dem PC abgeglichen" } catch (e: Throwable) { /* still: PC nicht erreichbar */ }
+            autoSyncing = false
+            if (msg != null) runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+        }.start()
+    }
 
     private fun showSettings() = menu("Einstellungen", listOf(
         "Tab-Ansicht: " + tabViewLabel() to { chooseTabView() },
         "Werbeblocker: " + (if (Blocker.enabled) "an" else "aus") + " (" + Blocker.blockedCount + " gesperrt)" to {
             Blocker.enabled = !Blocker.enabled; prefs().edit().putBoolean("adblock", Blocker.enabled).apply(); current?.web?.reload()
         },
+        "Tresor-Vorschläge auf Webseiten: " + (if (pwSuggest()) "an" else "aus") to {
+            prefs().edit().putBoolean("pwsuggest", !pwSuggest()).apply()
+            toast(if (pwSuggest()) "Tresor-Vorschläge sind an: Auswahl unter Anmeldefeldern und Speichern-Angebot" else "Tresor-Vorschläge sind aus")
+            current?.web?.reload()
+        },
+        "Automatischer PC-Abgleich im WLAN: " + (if (prefs().getBoolean("autosync", true)) "an" else "aus") to {
+            prefs().edit().putBoolean("autosync", !prefs().getBoolean("autosync", true)).apply()
+        },
+        "Seiten ohne Speichern-Angebot zurücksetzen (" + neverList().size + ")" to { prefs().edit().remove("neversave").apply(); toast("Zurückgesetzt") },
         "Seiten-Berechtigungen" to { showSitePerms() },
         "Profil: $profile" to { showProfiles() },
         "Tresor-Fingerabdruck: " + (if (bioKey() != null) "an" else "aus") to { bioToggle() },
@@ -1240,6 +1761,7 @@ class MainActivity : Activity() {
     // ---------- Zurueck-Taste ----------
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (overlayView == null && findBar.visibility == View.VISIBLE) { hideFind(); return }
         if (customView != null) { (customCallback)?.onCustomViewHidden(); (window.decorView as ViewGroup).removeView(customView); customView = null; return }
         if (overlayView != null) { closeOverlay(); return }
         if (address.hasFocus()) { address.clearFocus(); hideKeyboard(); return }

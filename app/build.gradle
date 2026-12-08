@@ -4,6 +4,8 @@ plugins {
 }
 dependencies {
     implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+    implementation 'androidx.webkit:webkit:1.11.0'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
 }
 android {
     namespace 'de.raphtor.browser'
@@ -12,8 +14,8 @@ android {
         applicationId 'de.raphtor.browser'
         minSdk 26
         targetSdk 34
-        versionCode 11
-        versionName '0.9.1'
+        versionCode 17
+        versionName '0.12.0'
     }
     def sp = new Properties()
     def spFile = new File(System.getenv('RAPHTOR_SIGNING') ?: 'H:/Eigene Games/Werkzeuge/android/signing.properties')
