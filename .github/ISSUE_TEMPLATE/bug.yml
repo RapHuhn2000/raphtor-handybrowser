@@ -1,0 +1,23 @@
+name: Report a bug
+description: Something does not work properly
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: was
+    attributes:
+      label: What happened?
+      description: Briefly describe what you did and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version (and Android version)
+      description: See Menu → Settings.
+      placeholder: e.g. 0.12.1
+  - type: textarea
+    id: mehr
+    attributes:
+      label: More (optional)
+      description: Page address, screenshot or error message. Please no passwords or personal data.

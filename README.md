@@ -1,25 +1,48 @@
+<div align="center">
+
+<img src="docs/logo.png" width="110" alt="Raphtor Handybrowser">
+
 # Raphtor Handybrowser
 
-Eigener Browser fuer Android, von RapHuhn2000. Das Gegenstueck zum Windows-Browser
-[Raphtor](https://github.com/RapHuhn2000/raphtor).
+**Der Browser für dein Android-Handy. Dunkel, schnell und mit Passwort-Abgleich zum PC.**
 
-- Tabs mit Vorschau (Liste, Karten oder Raster), Adressleiste mit Google-Suche
-- Startseite mit Kacheln (lange druecken zum Bearbeiten oder Loeschen)
-- Dunkelmodus erzwungen
-- Lesezeichen, Verlauf, Downloads-Fenster, Download-Waechter
-- Werbeblocker per DNS (AdGuard), Phishing-Warnung
-- Passwortmanager mit verschluesseltem Tresor (Format wie am PC, `vault.bin` importierbar), Fingerabdruck, Autofill
-- Berechtigungen pro Seite, Profile
-- Wischen vom linken/rechten Rand: zurueck/vor
-- Updates ueber die Releases dieses Repos
+[![Download](https://img.shields.io/badge/Download-Android_APK-7c5cff?style=for-the-badge&logo=android&logoColor=white)](https://github.com/RapHuhn2000/raphtor-handybrowser/releases/latest/download/Raphtor-Handybrowser.apk)
+[![Webseite](https://img.shields.io/badge/Webseite-ansehen-2b2b36?style=for-the-badge)](https://raphuhn2000.github.io/raphtor-handybrowser/)
+[![Version](https://img.shields.io/github/v/release/RapHuhn2000/raphtor-handybrowser?style=for-the-badge&color=5b6cff&label=Version)](https://github.com/RapHuhn2000/raphtor-handybrowser/releases/latest)
+[![Lizenz](https://img.shields.io/badge/Lizenz-MIT-2b2b36?style=for-the-badge)](LICENSE)
+
+Deutsch · [English](README.en.md)
+
+<img src="docs/startseite.png" alt="Die Startseite von Raphtor auf dem Handy" width="300">
+
+</div>
+
+## Warum Raphtor?
+
+Das Gegenstück zum Windows-Browser [Raphtor](https://github.com/RapHuhn2000/raphtor): gleicher Stil, gleiche Ideen, passend für das Handy. Nur 4,5 MB groß.
+
+| | |
+|---|---|
+| 🌙 **Immer dunkel** | Jede Seite wird abgedunkelt. Startseite mit Uhr, Google-Suche und Kacheln (lange drücken zum Bearbeiten). |
+| 🛡️ **Werbung raus** | Werbeblocker per DNS (AdGuard) und Phishing-Warnung. |
+| 🔑 **Passwortmanager** | Verschlüsselter Tresor mit Fingerabdruck und Autofill. Gleiches Format wie am PC (die Datei `vault.bin` lässt sich importieren). |
+| 🔄 **Abgleich mit dem PC** | Passwörter per WLAN mit Raphtor am PC abgleichen. Einmal koppeln, danach automatisch. |
+| 🗂️ **Tabs mit Vorschau** | Liste, Karten oder Raster, dazu ein privater Tab. |
+| 🔎 **Praktisch unterwegs** | Suchen auf der Seite, Übersetzen, Ziehen zum Aktualisieren, Wischen vom Rand für zurück und vor. |
+| 🔗 **Links** | Links aus anderen Apps öffnen in Raphtor, langes Drücken auf Links zeigt ein Menü zum Teilen und Öffnen. |
+| ⚙️ **Kontrolle** | Berechtigungen pro Seite, Profile, Download-Wächter, Lesezeichen und Verlauf mit Suche. |
 
 ## Installieren
-1. Unter [Releases](https://github.com/RapHuhn2000/raphtor-handybrowser/releases/latest) die `.apk` herunterladen.
-2. Antippen und "Installation aus unbekannten Quellen" erlauben, wenn Android danach fragt.
 
-Updates: Die App prueft beim Start (hoechstens alle 12 Stunden) und unter
-Menue -> Einstellungen -> "Nach Updates suchen", ob es eine neuere Release gibt.
-Installiert wird erst nach deiner Bestaetigung durch Android.
+1. [**Raphtor-Handybrowser.apk herunterladen**](https://github.com/RapHuhn2000/raphtor-handybrowser/releases/latest/download/Raphtor-Handybrowser.apk) (alle Versionen unter [Releases](https://github.com/RapHuhn2000/raphtor-handybrowser/releases)).
+2. Datei antippen. Wenn Android fragt, „Installation aus unbekannten Quellen“ erlauben.
+3. Fertig. Die App prüft beim Start (höchstens alle 12 Stunden) und unter Menü → Einstellungen → „Nach Updates suchen“, ob es eine neuere Version gibt. Installiert wird erst nach deiner Bestätigung durch Android.
+
+Voraussetzung: Android 8.0 oder neuer.
+
+## Feedback
+
+Fehler gefunden oder eine Idee? [Fehler melden](https://github.com/RapHuhn2000/raphtor-handybrowser/issues/new?template=fehler.yml) · [Idee vorschlagen](https://github.com/RapHuhn2000/raphtor-handybrowser/issues/new?template=idee.yml)
 
 ## Selbst bauen
 Benoetigt JDK 17 und das Android-SDK (Plattform 34, Build-Tools 34.0.0).

@@ -1,0 +1,12 @@
+name: Idee vorschlagen
+description: Das wünsche ich mir für Raphtor
+title: "[Idee] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idee
+    attributes:
+      label: Deine Idee
+      description: Was soll Raphtor können und wofür brauchst du es?
+    validations:
+      required: true

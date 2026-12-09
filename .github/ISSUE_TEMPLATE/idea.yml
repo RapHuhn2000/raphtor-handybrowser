@@ -1,0 +1,12 @@
+name: Suggest an idea
+description: This is what I would like for Raphtor
+title: "[Idea] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: What should Raphtor do, and what do you need it for?
+    validations:
+      required: true
