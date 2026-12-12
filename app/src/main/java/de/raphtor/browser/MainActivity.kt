@@ -56,6 +56,7 @@ private const val PRIV_PROFILE = "RaphtorPrivat"
 private const val ERR_TITLE = "Seite nicht erreichbar"
 
 class Tab(val web: WebView, val private: Boolean = false) {
+    var holder: androidx.swiperefreshlayout.widget.SwipeRefreshLayout? = null
     var title: String = "Neuer Tab"
     var url: String = START
     var thumb: Bitmap? = null
@@ -86,7 +87,6 @@ class MainActivity : Activity() {
     private lateinit var findBar: LinearLayout
     private lateinit var findInput: EditText
     private lateinit var findCount: TextView
-    private lateinit var refresher: androidx.swiperefreshlayout.widget.SwipeRefreshLayout
     @Volatile private var autoSyncing = false
     private lateinit var sugBox: LinearLayout
     private lateinit var sugScroll: ScrollView
@@ -108,6 +108,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         profile = globalPrefs().getString("profile", "Standard") ?: "Standard"
         if (profile != "Standard") try { WebView.setDataDirectorySuffix(profile.replace(' ', '_')) } catch (e: Exception) { /* WebView schon benutzt */ }
+        // Fehlersuche: nur wenn die Marker-Datei existiert (per adb anlegbar), sonst aus
+        if (File(filesDir, "debug.flag").exists()) WebView.setWebContentsDebuggingEnabled(true)
         buildUi()
         sweepPrivate()
         Blocker.enabled = prefs().getBoolean("adblock", true)
@@ -272,11 +274,6 @@ class MainActivity : Activity() {
         root.addView(findBar, LinearLayout.LayoutParams(-1, -2))
 
         content = FrameLayout(this).apply { setBackgroundColor(BG) }
-        refresher = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
-            setColorSchemeColors(ACCENT); setProgressBackgroundColorSchemeColor(BAR)
-            setOnRefreshListener { current?.web?.reload(); postDelayed({ isRefreshing = false }, 4000) }
-        }
-        content.addView(refresher, FrameLayout.LayoutParams(-1, -1))
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
 
         overlayHost = FrameLayout(this)
@@ -655,6 +652,12 @@ class MainActivity : Activity() {
         }
         val w = createWebView(priv)
         val tab = Tab(w, priv)
+        // Pro Tab eine eigene Zieh-Huelle (eine gemeinsame merkt sich den ersten Webview und misst spaeter falsch)
+        tab.holder = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
+            setColorSchemeColors(ACCENT); setProgressBackgroundColorSchemeColor(BAR)
+            setOnRefreshListener { w.reload(); postDelayed({ isRefreshing = false }, 4000) }
+            addView(w, ViewGroup.LayoutParams(-1, -1))
+        }
         tab.url = url
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
@@ -688,7 +691,7 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
                 if (!tab.private && view.title != ERR_TITLE) addHistory(view.title ?: tab.title, url)
-                refresher.isRefreshing = false
+                tab.holder?.isRefreshing = false
                 if (pwSuggest() && !tab.private) view.evaluateJavascript(PW_JS, null) // Rueckfall, falls das Start-Skript nicht unterstuetzt wird
                 if (tab === current) { updateAddress(tab); progress.visibility = View.INVISIBLE }
             }
@@ -752,10 +755,8 @@ class MainActivity : Activity() {
     private fun selectTab(tab: Tab) {
         current?.let { if (it !== tab) capture(it) }
         current = tab
-        refresher.removeAllViews()
-        (tab.web.parent as? ViewGroup)?.removeView(tab.web)
-        refresher.addView(tab.web, ViewGroup.LayoutParams(-1, -1))
-        refresher.isRefreshing = false
+        content.removeAllViews()
+        tab.holder?.let { (it.parent as? ViewGroup)?.removeView(it); content.addView(it, FrameLayout.LayoutParams(-1, -1)); it.isRefreshing = false }
         progress.visibility = View.INVISIBLE
         topBar.setBackgroundColor(if (tab.private) 0xFF2A1445.toInt() else BAR)
         address.hint = if (tab.private) "Privater Tab – mit Google suchen" else "Mit Google suchen oder Adresse eingeben"
@@ -768,6 +769,7 @@ class MainActivity : Activity() {
         if (i < 0) return
         tabs.removeAt(i)
         (tab.web.parent as? ViewGroup)?.removeView(tab.web)
+        (tab.holder?.parent as? ViewGroup)?.removeView(tab.holder)
         if (tab.private) { tab.web.clearHistory(); tab.web.clearFormData() }
         tab.web.destroy()
         if (tab.private && tabs.none { it.private }) dropPrivateProfile()
