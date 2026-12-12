@@ -20,10 +20,25 @@ object Blocker {
         if (!host.contains('.') || ip4.matches(host) || host.contains(':') ||
             host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".localhost")) return false
         val c = cache[host]
-        if (c != null && System.currentTimeMillis() - c.t < 5 * 60 * 1000) return c.blocked
+        if (c != null) {
+            val age = System.currentTimeMillis() - c.t
+            if (age < FRESH) return c.blocked
+            // Seiten nicht warten lassen: altes Ergebnis gilt, im Hintergrund wird neu gefragt
+            if (age < STALE) { if (refreshing.add(host)) refresher.execute { try { ask(host) } finally { refreshing.remove(host) } }; return c.blocked }
+        }
+        val b = ask(host)
+        if (b) blockedCount++
+        return b
+    }
+
+    private const val FRESH = 30 * 60 * 1000L
+    private const val STALE = 24 * 60 * 60 * 1000L
+    private val refreshing = ConcurrentHashMap.newKeySet<String>()
+    private val refresher = java.util.concurrent.Executors.newFixedThreadPool(2)
+
+    private fun ask(host: String): Boolean {
         val b = lookup(host)
         cache[host] = Entry(b, System.currentTimeMillis())
-        if (b) blockedCount++
         return b
     }
 
@@ -45,11 +60,13 @@ object Blocker {
             q.write(0); q.write(0); q.write(1); q.write(0); q.write(1) // Typ A, Klasse IN
             val data = q.toByteArray()
             DatagramSocket().use { s ->
-                s.soTimeout = 1500
-                s.send(DatagramPacket(data, data.size, InetAddress.getByName(DNS_IP), 53))
+                val server = InetAddress.getByName(DNS_IP)
+                s.send(DatagramPacket(data, data.size, server, 53))
                 val buf = ByteArray(1500)
                 val p = DatagramPacket(buf, buf.size)
-                s.receive(p)
+                // ein verlorenes Paket schnell wiederholen, statt die Seite lange aufzuhalten
+                try { s.soTimeout = 350; s.receive(p) }
+                catch (e: java.net.SocketTimeoutException) { s.send(DatagramPacket(data, data.size, server, 53)); s.soTimeout = 600; s.receive(p) }
                 val len = p.length
                 if (len < 12 || ((u8(buf, 0) shl 8) or u8(buf, 1)) != id) return false
                 val rcode = u8(buf, 3) and 15

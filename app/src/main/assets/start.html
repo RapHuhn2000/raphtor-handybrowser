@@ -33,6 +33,12 @@
   dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
   dialog button { height: 36px; padding: 0 16px; border: 0; border-radius: 10px; background: rgba(255,255,255,.1); color: #fff; font-size: 13px; cursor: pointer; }
   dialog button.primary { background: #7c5cff; }
+  @keyframes rein { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  #clock, #date { animation: rein .3s ease-out both; }
+  form { animation: rein .3s ease-out .04s both; }
+  #grid { animation: rein .32s ease-out .08s both; }
+  .tile:active { transform: scale(.93); background: rgba(255,255,255,.14); }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>

@@ -64,6 +64,10 @@ class Tab(val web: WebView, val private: Boolean = false) {
     var title: String = "Neuer Tab"
     var url: String = START
     var thumb: Bitmap? = null
+    var pending: String? = null   // wiederhergestellter Tab: erst laden, wenn er angezeigt wird
+    var saved: Bundle? = null    // entladener Tab: Zurueck-Verlauf bis zum naechsten Anzeigen
+    var lastUsed = 0L
+    var onVisible: (() -> Unit)? = null
     var lens = false   // Kamerasuche: Zwischenseite nach dem Ergebnis aus dem Zurueck-Verlauf nehmen
 }
 
@@ -115,7 +119,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         profile = globalPrefs().getString("profile", "Standard") ?: "Standard"
-        if (profile != "Standard") try { WebView.setDataDirectorySuffix(profile.replace(' ', '_')) } catch (e: Exception) { /* WebView schon benutzt */ }
+        if (profile != "Standard" && Build.VERSION.SDK_INT >= 28) try { WebView.setDataDirectorySuffix(profile.replace(' ', '_')) } catch (e: Exception) { /* WebView schon benutzt */ }
         // Fehlersuche: nur wenn die Marker-Datei existiert (per adb anlegbar), sonst aus
         if (File(filesDir, "debug.flag").exists()) WebView.setWebContentsDebuggingEnabled(true)
         buildUi()
@@ -127,7 +131,11 @@ class MainActivity : Activity() {
         Vault.init(if (profile == "Standard") filesDir else File(filesDir, "profile_" + profile.replace(' ', '_')).apply { mkdirs() })
         val saved = prefs().getString("tabs", null)
         val urls = saved?.split("\n")?.filter { it.isNotBlank() } ?: emptyList()
-        if (urls.isEmpty()) newTab(START) else urls.forEach { newTab(it) }
+        if (urls.isEmpty()) newTab(START) else {
+            // Nur den sichtbaren Tab sofort laden, die anderen erst beim Antippen (schneller Start, weniger Speicher)
+            urls.forEach { newTab(it, select = false, lazy = true) }
+            selectTab(tabs.last())
+        }
         handleIntent(intent)
         val lastCheck = globalPrefs().getLong("lastUpdateCheck", 0L)
         if (System.currentTimeMillis() - lastCheck > 12L * 3600 * 1000) {
@@ -206,6 +214,8 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         lockHandler.removeCallbacks(lockCheck)
+        stage.clear(); flying = false; barDrag = false; barDown = false; barGen++; barShot = null; barPeek = null; barPeekTab = null
+        current?.holder?.let { it.alpha = 1f; it.translationX = 0f }
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
             if (prefs().getBoolean("bgaudio", true) && !isInPictureInPictureMode && am.isMusicActive)
@@ -215,7 +225,7 @@ class MainActivity : Activity() {
     }
 
     private fun saveTabs(commit: Boolean) {
-        val e = prefs().edit().putString("tabs", tabs.filter { !it.private }.joinToString("\n") { it.web.url ?: it.url })
+        val e = prefs().edit().putString("tabs", tabs.filter { !it.private }.joinToString("\n") { it.pending ?: it.web.url ?: it.url })
         if (commit) e.commit() else e.apply()
         CookieManager.getInstance().flush()
     }
@@ -235,6 +245,7 @@ class MainActivity : Activity() {
     private fun roundBtn(label: String, size: Int = 18, onClick: () -> Unit) = TextView(this).apply {
         text = label; setTextColor(TEXT); textSize = size.toFloat(); gravity = Gravity.CENTER
         layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)); setOnClickListener { onClick() }
+        Motion.touch(this, round = true)
     }
 
     private fun buildUi() {
@@ -256,7 +267,12 @@ class MainActivity : Activity() {
             setHintTextColor(SUB); setTextColor(TEXT); textSize = 15f
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
-            background = flat(0x22FFFFFF, 22); setPadding(dp(16), 0, dp(16), 0)
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), flat(0x33FFFFFF, 22).also { it.setStroke(dp(2), ACCENT) })
+                addState(intArrayOf(), flat(0x22FFFFFF, 22))
+                setEnterFadeDuration(160); setExitFadeDuration(160)
+            }
+            setPadding(dp(16), 0, dp(16), 0)
             layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
             setSelectAllOnFocus(true)
             setOnEditorActionListener { v, actionId, event ->
@@ -272,6 +288,7 @@ class MainActivity : Activity() {
             override fun afterTextChanged(e: android.text.Editable?) { if (address.hasFocus()) refreshSuggest() }
         })
         address.setOnFocusChangeListener { _, has -> if (has) refreshSuggest() else { sugGen++; sugScroll.visibility = View.GONE } }
+        Motion.touch(secureIcon, round = true)
         tabCount = roundBtn("1", 13) { showTabs() }.apply {
             setTypeface(typeface, Typeface.BOLD)
             background = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(dp(2), TEXT); cornerRadius = dp(8).toFloat() }
@@ -325,12 +342,18 @@ class MainActivity : Activity() {
         sugScroll = ScrollView(this).apply { setBackgroundColor(BAR); visibility = View.GONE; elevation = dp(6).toFloat(); addView(sugBox) }
         frame.addView(sugScroll, FrameLayout.LayoutParams(-1, -2).apply { topMargin = dp(59) })
         frame.addView(overlayHost, FrameLayout.LayoutParams(-1, -1))
+        val stageHost = FrameLayout(this)
+        frame.addView(stageHost, FrameLayout.LayoutParams(-1, -1))
+        stage = Stage(window, stageHost, BG)
         setContentView(frame)
+        preferSmooth()
     }
 
     // ---------- Vollbild-Fenster (Tabs, Downloads) ----------
     private fun showOverlay(title: String, body: View, actions: List<Pair<String, () -> Unit>> = emptyList()) {
-        closeOverlay(); hideKeyboard(); sugScroll.visibility = View.GONE
+        val refresh = overlayView != null // dieselbe Ansicht neu aufbauen: ohne Animation, sonst flackert es
+        overlayView?.let { overlayHost.removeView(it) }; overlayView = null
+        overlayHost.removeAllViews(); hideKeyboard(); sugScroll.visibility = View.GONE
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); isClickable = true }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(BAR); setPadding(dp(16), dp(6), dp(4), dp(6)) }
         head.addView(TextView(this).apply {
@@ -340,41 +363,70 @@ class MainActivity : Activity() {
         for ((label, fn) in actions) head.addView(TextView(this).apply {
             text = label; setTextColor(ACCENT_LIGHT); textSize = 14f; gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0)
             layoutParams = LinearLayout.LayoutParams(-2, dp(44)); setOnClickListener { fn() }
+            Motion.touch(this)
         })
         head.addView(roundBtn("\u2715") { closeOverlay() })
         box.addView(head, LinearLayout.LayoutParams(-1, -2))
         box.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
         overlayHost.addView(box, FrameLayout.LayoutParams(-1, -1))
         overlayView = box
+        if (!refresh) Motion.appear(box, 0f, 160)
     }
 
-    private fun closeOverlay() { overlayView?.let { overlayHost.removeView(it) }; overlayView = null }
+    private fun closeOverlay() {
+        val v = overlayView ?: return
+        overlayView = null
+        Motion.vanish(v, dp(20).toFloat()) { overlayHost.removeView(v) }
+    }
 
     // ---------- Tab-Vorschau ----------
-    private fun capture(t: Tab) {
+    /** Bildschirmfoto der sichtbaren Seite direkt von der Grafikkarte; done laeuft in jedem Fall. */
+    private fun capture(t: Tab, done: () -> Unit = {}) {
         val w = t.web
-        if (w.width <= 0 || w.height <= 0 || w.parent == null) return
+        val covered = stage.busy || overlayHost.childCount > 0 || lockCover != null || sugScroll.visibility == View.VISIBLE
+        if (covered || w.width <= 0 || w.height <= 0 || !w.isAttachedToWindow) { done(); return }
         try {
-            val tw = 360; val th = 450
-            val bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
-            val c = Canvas(bmp); c.drawColor(BG)
-            val sc = tw.toFloat() / w.width
-            c.scale(sc, sc); w.draw(c)
-            t.thumb = bmp
-        } catch (e: Throwable) { /* keine Vorschau */ }
+            val loc = IntArray(2); w.getLocationInWindow(loc)
+            val height = minOf(w.height, w.width * 5 / 4)
+            val bmp = Bitmap.createBitmap(360, maxOf(1, 360 * height / w.width), Bitmap.Config.ARGB_8888)
+            android.view.PixelCopy.request(window, android.graphics.Rect(loc[0], loc[1], loc[0] + w.width, loc[1] + height), bmp,
+                { result -> if (result == android.view.PixelCopy.SUCCESS) t.thumb = bmp; done() }, privHandler)
+        } catch (e: Throwable) { done() }
     }
 
     private fun tabTitle(t: Tab) = if (hidden(t)) "\uD83D\uDD76 Privater Tab" else (if (t.private) "\uD83D\uDD76 " else "") + (if (t.url == START) "Startseite" else t.title.ifBlank { t.url })
 
     private fun thumbView(t: Tab): ImageView = ImageView(this).apply {
+        tag = t
         setBackgroundColor(BG); scaleType = ImageView.ScaleType.MATRIX
         val b = if (hidden(t)) null else t.thumb
-        if (b != null) {
+        if (b == null) setImageDrawable(placeholder(t))
+        else {
             setImageBitmap(b)
             addOnLayoutChangeListener { v, l, _, r, _, _, _, _, _ ->
                 if (r - l > 0) { val sc = (r - l).toFloat() / b.width; (v as ImageView).imageMatrix = Matrix().apply { setScale(sc, sc) } }
             }
         }
+    }
+
+    /** Fuer Tabs ohne Vorschaubild (noch nicht besucht): Flaeche mit Anfangsbuchstaben. */
+    private fun placeholder(t: Tab) = object : android.graphics.drawable.Drawable() {
+        private val letter = when {
+            hidden(t) -> "\uD83D\uDD76"
+            t.url == START -> "\u2302"
+            else -> (Uri.parse(t.url).host?.removePrefix("www.")?.firstOrNull() ?: '\u2022').uppercase()
+        }
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF6E659E.toInt(); textAlign = android.graphics.Paint.Align.CENTER; textSize = dp(40).toFloat()
+        }
+        override fun draw(c: Canvas) {
+            c.drawColor(0xFF232039.toInt())
+            c.drawText(letter, bounds.exactCenterX(), bounds.exactCenterY() - (paint.ascent() + paint.descent()) / 2, paint)
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(filter: android.graphics.ColorFilter?) { paint.colorFilter = filter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity() = android.graphics.PixelFormat.OPAQUE
     }
 
     private fun tabCard(t: Tab, thumbH: Int): FrameLayout {
@@ -392,7 +444,8 @@ class MainActivity : Activity() {
         col.addView(head, LinearLayout.LayoutParams(-1, dp(36)))
         col.addView(thumbView(t), LinearLayout.LayoutParams(-1, thumbH))
         card.addView(col)
-        card.setOnClickListener { selectTab(t); closeOverlay() }
+        card.setOnClickListener { openFromOverview(t, card) }
+        Motion.touch(card, 14); Motion.swipeAway(card) { closeTab(t); showTabs() }
         return card
     }
 
@@ -419,7 +472,8 @@ class MainActivity : Activity() {
                 col.addView(TextView(this).apply { text = if (t.url == START || hidden(t)) "" else t.url; setTextColor(SUB); textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
                 row.addView(col)
                 row.addView(roundBtn("\u2715", 16) { closeTab(t); showTabs() })
-                row.setOnClickListener { selectTab(t); closeOverlay() }
+                row.setOnClickListener { openFromOverview(t, row) }
+                Motion.touch(row, 12); Motion.swipeAway(row) { closeTab(t); showTabs() }
                 box.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
             }
         } }
@@ -434,9 +488,223 @@ class MainActivity : Activity() {
         return ScrollView(this).apply { addView(box) }
     }
 
+    private lateinit var stage: Stage
+    private var flying = false
+    private var tabScroll: ScrollView? = null
+
+    // ---------- Fluessig: hoechste Bildrate der aktuellen Aufloesung ----------
+    private fun preferSmooth() {
+        @Suppress("DEPRECATION")
+        val d = (if (Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay) ?: return
+        val cur = d.mode
+        val best = d.supportedModes.filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }.maxByOrNull { it.refreshRate } ?: return
+        // nur anfordern, wenn das Handy Apps sonst langsamer zeigt (schont den Akku)
+        if (best.refreshRate > cur.refreshRate + 1) window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
+    }
+
+    // ---------- Uebergaenge ----------
+    private fun thumbOrPlaceholder(t: Tab): Bitmap = (if (hidden(t)) null else t.thumb) ?: Bitmap.createBitmap(360, 450, Bitmap.Config.ARGB_8888).also {
+        val d = placeholder(t); d.setBounds(0, 0, 360, 450); d.draw(Canvas(it))
+    }
+
+    /** Aus der Uebersicht: die Vorschau waechst auf die ganze Seite. */
+    private fun openFromOverview(t: Tab, from: View) {
+        if (flying) return
+        val thumb = from.findViewWithTag<View>(t)
+        if (thumb == null || thumb.width == 0 || hidden(t)) { selectTab(t); closeOverlay(); return }
+        flying = true
+        val unloaded = t.pending != null
+        val start = stage.rectOf(thumb); val full = stage.rectOf(content)
+        val img = stage.layer(thumbOrPlaceholder(t), full)
+        selectTab(t, animate = false)
+        closeOverlay()
+        stage.fly(img, full, start, full) {
+            flying = false
+            var done = false
+            val finish = { if (!done) { done = true; stage.drop(img) } }
+            if (unloaded && t.web.progress < 100) t.onVisible = { finish() }
+            else t.web.postVisualStateCallback(1L, object : WebView.VisualStateCallback() { override fun onComplete(requestId: Long) { finish() } })
+            img.postDelayed({ finish() }, if (unloaded) 1500 else 450)
+        }
+    }
+
+    /** In die Uebersicht: die Seite schrumpft in ihre Karte. */
+    private fun flyIntoOverview(t: Tab, body: ScrollView) {
+        val thumb = body.findViewWithTag<View>(t)
+        if (thumb == null || hidden(t) || t.thumb == null) return
+        val full = stage.rectOf(content); val end = stage.rectOf(thumb)
+        if (end.width() == 0 || end.top >= full.bottom) return
+        flying = true
+        val img = stage.layer(t.thumb!!, full)
+        thumb.alpha = 0f
+        stage.fly(img, full, full, end) { thumb.alpha = 1f; stage.remove(img); flying = false }
+    }
+
+    /** Neuer Tab waechst aus dem Tab-Zaehler heraus. */
+    private fun growIn(v: View) {
+        v.post {
+            v.pivotX = v.width * 0.82f; v.pivotY = 0f
+            v.scaleX = 0.82f; v.scaleY = 0.82f; v.translationY = dp(36).toFloat()
+            v.animate().scaleX(1f).scaleY(1f).translationY(0f).setStartDelay(0).setDuration(260)
+                .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)).start()
+        }
+    }
+
+    // ---------- Zurueck / Vor mit Seitenwechsel ----------
+    private fun navigate(dir: Int, ready: Bitmap? = null) {
+        val w = current?.web ?: return
+        if (if (dir < 0) !w.canGoBack() else !w.canGoForward()) return
+        val go = { if (dir < 0) w.goBack() else w.goForward() }
+        fun run(shot: Bitmap?) {
+            if (shot == null || w !== current?.web) { go(); return }
+            val area = stage.rectOf(content)
+            val img = stage.layer(shot, area)
+            go()
+            var started = false
+            val start = { if (!started) { started = true
+                if (dir < 0) stage.slide(img, area.width().toFloat()) { stage.remove(img) } // alte Seite gleitet nach rechts weg
+                else stage.slide(img, -area.width().toFloat()) { stage.remove(img) }
+            } }
+            w.postVisualStateCallback(2L, object : WebView.VisualStateCallback() { override fun onComplete(requestId: Long) { start() } })
+            img.postDelayed({ start() }, 90)
+        }
+        if (ready != null) run(ready) else stage.shoot(content) { run(it) }
+    }
+
+    private var edgeShot: Bitmap? = null
+    private var edgeShooting = false
+    private var edgeBubble: TextView? = null
+
+    private fun bubble(dir: Int, dx: Float, y: Float) {
+        val size = dp(48)
+        val b = edgeBubble ?: TextView(this).apply {
+            text = if (dir < 0) "\u2190" else "\u2192"; setTextColor(TEXT); textSize = 20f; gravity = Gravity.CENTER
+            background = flat(ACCENT, 24); elevation = dp(6).toFloat()
+        }.also { (content.parent.parent as FrameLayout).addView(it, FrameLayout.LayoutParams(size, size)); edgeBubble = it }
+        val pull = minOf(1f, Math.abs(dx) / dp(90))
+        val x = if (dir < 0) -size + pull * (size + dp(8)) else resources.displayMetrics.widthPixels - pull * (size + dp(8))
+        val top = IntArray(2); (b.parent as View).getLocationOnScreen(top)
+        b.translationX = x; b.translationY = y - top[1] - size / 2 - dp(24)
+        b.alpha = pull; val s = if (pull >= 1f) 1.12f else 0.85f + 0.15f * pull; b.scaleX = s; b.scaleY = s
+    }
+
+    private fun dropBubble() {
+        val b = edgeBubble ?: return
+        edgeBubble = null
+        b.animate().alpha(0f).scaleX(0.6f).scaleY(0.6f).setDuration(140).withEndAction { (b.parent as? ViewGroup)?.removeView(b) }.start()
+    }
+
+    // ---------- Auf der Leiste wischen wechselt den Tab ----------
+    private var barDown = false
+    private var barDrag = false
+    private var barX = 0f
+    private var barY = 0f
+    private var barSpeed: android.view.VelocityTracker? = null
+    private var barPeek: ImageView? = null
+    private var barPeekTab: Tab? = null
+    private var barShot: ImageView? = null   // Foto der Seite: laesst sich viel billiger bewegen als die Seite selbst
+    private var barGen = 0
+
+    private fun barSwipe(ev: MotionEvent): Boolean {
+        val holder = current?.holder ?: return false
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val loc = IntArray(2); topBar.getLocationOnScreen(loc)
+                barDown = overlayView == null && !flying && !address.hasFocus() && customView == null && lockCover == null &&
+                    tabs.size > 1 && ev.rawY >= loc[1] && ev.rawY <= loc[1] + topBar.height
+                barDrag = false; barX = ev.rawX; barY = ev.rawY
+                barSpeed?.recycle(); barSpeed = if (barDown) android.view.VelocityTracker.obtain().apply { addMovement(ev) } else null
+            }
+            MotionEvent.ACTION_MOVE -> if (barDown) {
+                barSpeed?.addMovement(ev)
+                val dx = ev.rawX - barX
+                if (!barDrag && Math.abs(dx) > dp(14) && Math.abs(dx) > 2 * Math.abs(ev.rawY - barY)) {
+                    barDrag = true
+                    current?.let { capture(it) } // Vorschau sichern, solange die Seite noch ruhig steht
+                    val gen = ++barGen
+                    stage.shoot(content, 0.5f) { bmp ->
+                        if (bmp == null || gen != barGen || !barDrag) return@shoot
+                        val img = stage.layer(bmp, stage.rectOf(content))
+                        img.translationX += holder.translationX
+                        holder.translationX = 0f; holder.alpha = 0f // unsichtbar, aber weiter bereit (sonst stockt es beim Wiedereinblenden)
+                        barShot = img
+                    }
+                    val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                    super.dispatchTouchEvent(cancel); cancel.recycle()
+                }
+                if (barDrag) {
+                    val kind = tabs.filter { it.private == current?.private } // normale und private Tabs getrennt
+                    val next = kind.getOrNull(kind.indexOf(current) + if (dx < 0) 1 else -1)
+                    val area = stage.rectOf(content)
+                    if (next !== barPeekTab) {
+                        barPeek?.let { stage.remove(it) }
+                        barPeekTab = next
+                        barPeek = next?.let { stage.layer(thumbOrPlaceholder(it), area) }
+                    }
+                    val move = if (next == null) dx * 0.22f else dx
+                    barShot?.let { it.translationX = area.left + move } ?: run { holder.translationX = move }
+                    barPeek?.translationX = area.left + move + if (dx < 0) area.width() else -area.width()
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (barDown) {
+                barDown = false
+                if (!barDrag) return false
+                barDrag = false
+                barGen++
+                val shot = barShot; barShot = null
+                val moving: View = shot ?: holder
+                val home = if (shot != null) stage.rectOf(content).left.toFloat() else 0f
+                val restore = { holder.translationX = 0f; holder.alpha = 1f; shot?.let { stage.remove(it) }; Unit }
+                barSpeed?.addMovement(ev); barSpeed?.computeCurrentVelocity(1000)
+                val vx = barSpeed?.xVelocity ?: 0f
+                val dx = ev.rawX - barX
+                val area = stage.rectOf(content); val w = area.width().toFloat()
+                val peek = barPeek; val next = barPeekTab
+                barPeek = null; barPeekTab = null
+                val go = ev.actionMasked == MotionEvent.ACTION_UP && next != null && (Math.abs(dx) > w * 0.3f || Math.abs(vx) > dp(600) && vx * dx > 0)
+                if (go && peek != null && next != null) {
+                    flying = true
+                    stage.slide(moving, home + if (dx < 0) -w else w, 200)
+                    stage.slide(peek, area.left.toFloat(), 200) {
+                        restore()
+                        selectTab(next, animate = false)
+                        flying = false
+                        peek.postDelayed({ stage.drop(peek) }, 120)
+                    }
+                } else {
+                    stage.slide(moving, home, 180) { restore() }
+                    peek?.let { p -> stage.slide(p, area.left + if (dx < 0) w else -w, 180) { stage.remove(p) } }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private var tabsOpening = false
+
     private fun showTabs() {
-        current?.let { capture(it) }
-        showOverlay("Tabs (${tabs.size})", tabsBody(), listOf("+ Neuer Tab" to { closeOverlay(); newTab(START) }, "+ Privat" to { closeOverlay(); newTab(START, true, true) }))
+        if (tabsOpening || flying) return
+        val open = {
+            tabsOpening = false
+            val y = if (overlayView != null) tabScroll?.scrollY ?: 0 else 0 // nach dem Schliessen eines Tabs an der Stelle bleiben
+            val first = overlayView == null
+            val body = tabsBody() as ScrollView
+            tabScroll = body
+            showOverlay("Tabs (${tabs.size})", body, listOf("+ Neuer Tab" to { closeOverlay(); newTab(START) }, "+ Privat" to { closeOverlay(); newTab(START, true, true) }))
+            if (y > 0) body.post { body.scrollTo(0, y) }
+            val now = current
+            if (first && now != null) body.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    body.viewTreeObserver.removeOnPreDrawListener(this)
+                    flyIntoOverview(now, body)
+                    return true
+                }
+            })
+        }
+        val t = current
+        if (t == null || overlayView != null) open() else { tabsOpening = true; capture(t) { open() } }
     }
 
     private fun tabViewLabel() = when (globalPrefs().getString("tabview", "raster")) { "karten" -> "Karten"; "raster" -> "Raster"; else -> "Liste" }
@@ -534,24 +802,38 @@ class MainActivity : Activity() {
                 current?.let { updateAddress(it) }
             }
         }
+        if (barSwipe(ev)) return true
         if (overlayView == null) when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                edgeShot = null
                 val w = resources.displayMetrics.widthPixels
                 swipeEdge = when { ev.rawX < dp(28) -> 1; ev.rawX > w - dp(28) -> 2; else -> 0 }
                 swipeX = ev.rawX; swipeY = ev.rawY
+                val bar = IntArray(2); topBar.getLocationOnScreen(bar)
+                val web = current?.web
+                if (lockCover != null || customView != null || ev.rawY <= bar[1] + topBar.height || web == null || (swipeEdge == 1 && !web.canGoBack()) || (swipeEdge == 2 && !web.canGoForward())) swipeEdge = 0
+                edgeShooting = false
+            }
+            MotionEvent.ACTION_MOVE -> if (swipeEdge != 0) {
+                val dx = ev.rawX - swipeX
+                val inward = if (swipeEdge == 1) dx > dp(12) else dx < -dp(12)
+                if (inward && Math.abs(ev.rawY - swipeY) < Math.abs(dx)) {
+                    if (!edgeShooting) { edgeShooting = true; stage.shoot(content) { edgeShot = it } } // Foto vor dem Pfeil
+                    bubble(if (swipeEdge == 1) -1 else 1, dx, ev.rawY)
+                } else dropBubble()
             }
             MotionEvent.ACTION_UP -> {
+                dropBubble()
                 if (swipeEdge != 0) {
                     val dx = ev.rawX - swipeX; val dy = ev.rawY - swipeY
                     if (Math.abs(dx) > dp(90) && Math.abs(dy) < Math.abs(dx) / 2) {
-                        val w = current?.web
-                        if (swipeEdge == 1 && dx > 0 && w != null && w.canGoBack()) w.goBack()
-                        else if (swipeEdge == 2 && dx < 0 && w != null && w.canGoForward()) w.goForward()
+                        if (swipeEdge == 1 && dx > 0) navigate(-1, edgeShot)
+                        else if (swipeEdge == 2 && dx < 0) navigate(1, edgeShot)
                     }
                 }
                 swipeEdge = 0
             }
-            MotionEvent.ACTION_CANCEL -> swipeEdge = 0
+            MotionEvent.ACTION_CANCEL -> { swipeEdge = 0; dropBubble() }
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -710,6 +992,7 @@ class MainActivity : Activity() {
         for ((label, fn) in items) box.addView(TextView(this).apply {
             text = label; setTextColor(TEXT); textSize = 15f; setPadding(dp(14), dp(11), dp(14), dp(11))
             setOnClickListener { dlg.dismiss(); fn() }
+            Motion.touch(this)
         })
         val b = darkDialog()
         if (title != null) b.setTitle(title)
@@ -746,6 +1029,10 @@ class MainActivity : Activity() {
             }
         }
         (if (priv) androidx.webkit.ProfileStore.getInstance().getOrCreateProfile(PRIV_PROFILE).cookieManager else CookieManager.getInstance()).setAcceptThirdPartyCookies(w, true)
+        try {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.BACK_FORWARD_CACHE))
+                androidx.webkit.WebSettingsCompat.setBackForwardCacheEnabled(w.settings, true)
+        } catch (e: Throwable) { /* dann wird beim Zurueckgehen neu geladen */ }
         w.setFindListener { ord, num, _ ->
             if (w === current?.web) findCount.text = if (findInput.text.isEmpty()) "" else if (num == 0) "0" else "${ord + 1}/$num"
         }
@@ -782,7 +1069,7 @@ class MainActivity : Activity() {
         return w
     }
 
-    private fun newTab(url: String, select: Boolean = true, priv: Boolean = false): Tab {
+    private fun newTab(url: String, select: Boolean = true, priv: Boolean = false, lazy: Boolean = false): Tab {
         if (priv && !privSupported()) {
             toast("Private Tabs werden von der WebView dieses Handys nicht unterstützt (bitte „Android System WebView“ aktualisieren).")
             return current ?: tabs.firstOrNull() ?: newTab(START)
@@ -824,6 +1111,17 @@ class MainActivity : Activity() {
                 handler.cancel()
                 showErrorPage(view, error.url ?: (view.url ?: ""), "Das Sicherheitszertifikat der Seite ist ungültig oder abgelaufen. Aus Sicherheitsgründen wird die Seite nicht geöffnet.")
             }
+            // Ohne diese Methode beendet Android die ganze App, wenn der Seiten-Prozess abstuerzt oder wegen Speichermangel stirbt
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                view.post { tabs.firstOrNull { it.web === view }?.let { rendererGone(it) } }
+                return true
+            }
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                if (url == "about:blank" || tab.pending != null) return
+                tab.url = url
+                if (tab === current) updateAddress(tab)
+            }
+            override fun onPageCommitVisible(view: WebView, url: String) { tab.onVisible?.invoke(); tab.onVisible = null }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 applyDark(view, Uri.parse(url).host)
                 tab.url = url
@@ -840,7 +1138,7 @@ class MainActivity : Activity() {
         }
         w.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, p: Int) {
-                if (tab === current) { progress.progress = p; progress.visibility = if (p in 1..99) View.VISIBLE else View.INVISIBLE }
+                if (tab === current) showProgress(p)
             }
             override fun onReceivedTitle(view: WebView, t: String?) { tab.title = t ?: tab.title }
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message): Boolean {
@@ -889,22 +1187,79 @@ class MainActivity : Activity() {
             }
         }
         tabs.add(tab)
-        if (url != "about:blank") w.loadUrl(url)
-        if (select) selectTab(tab) else updateCount()
+        if (lazy) {
+            tab.pending = url
+            tab.title = Uri.parse(url).host?.removePrefix("www.") ?: tab.title
+        } else if (url != "about:blank") w.loadUrl(url)
+        if (select) {
+            selectTab(tab, animate = false)
+            if (tabs.size > 1 && !lazy) tab.holder?.let { growIn(it) }
+        } else updateCount()
         return tab
     }
 
-    private fun selectTab(tab: Tab) {
-        current?.let { if (it !== tab) capture(it) }
+    private fun selectTab(tab: Tab, animate: Boolean = true) {
+        val previous = current
+        previous?.let { if (it !== tab) capture(it) }
         current = tab
+        tab.lastUsed = System.currentTimeMillis()
+        tab.pending?.let { url ->
+            tab.pending = null
+            val state = tab.saved; tab.saved = null
+            if (state == null || tab.web.restoreState(state) == null) tab.web.loadUrl(url)
+        }
         content.removeAllViews()
-        tab.holder?.let { (it.parent as? ViewGroup)?.removeView(it); content.addView(it, FrameLayout.LayoutParams(-1, -1)); it.isRefreshing = false }
-        progress.visibility = View.INVISIBLE
-        topBar.setBackgroundColor(if (tab.private) 0xFF2A1445.toInt() else BAR)
+        tab.holder?.let { (it.parent as? ViewGroup)?.removeView(it); content.addView(it, FrameLayout.LayoutParams(-1, -1)); it.isRefreshing = false
+            it.animate().cancel(); it.translationX = 0f; it.translationY = 0f; it.scaleX = 1f; it.scaleY = 1f; it.alpha = 1f
+            if (animate && previous != null && previous !== tab) { // von der Seite, auf der der Tab liegt
+                val from = tabs.indexOf(previous); it.translationX = (if (from in 0 until tabs.indexOf(tab)) 1 else -1) * dp(56).toFloat()
+                stage.slide(it, 0f, 220)
+            } }
+        progress.animate().cancel(); progress.visibility = View.INVISIBLE; progress.progress = 0
+        tintTopBar(if (tab.private) 0xFF2A1445.toInt() else BAR)
         address.hint = if (tab.private) "Privater Tab – mit Google suchen" else "Mit Google suchen oder Adresse eingeben"
         hideFind()
         updateAddress(tab); updateCount()
         updatePrivLock()
+    }
+
+    private var lastCrash = 0L
+
+    /** Ersetzt den WebView eines Tabs durch einen leeren, der erst beim Anzeigen wieder laedt. */
+    private fun rebuild(old: Tab, url: String, state: Bundle?) {
+        val i = tabs.indexOf(old)
+        if (i < 0) return
+        val fresh = newTab(url, select = false, priv = old.private, lazy = true) // erst neu anlegen, dann entfernen (privates Profil bleibt)
+        tabs.remove(fresh); tabs[i] = fresh
+        fresh.title = old.title; fresh.thumb = old.thumb; fresh.saved = state; fresh.lastUsed = old.lastUsed
+        val wasCurrent = current === old
+        (old.web.parent as? ViewGroup)?.removeView(old.web)
+        (old.holder?.parent as? ViewGroup)?.removeView(old.holder)
+        old.web.destroy()
+        if (wasCurrent) { current = null; selectTab(fresh) } else updateCount()
+    }
+
+    private fun rendererGone(t: Tab) {
+        var url = t.pending ?: t.url
+        if (t === current) {
+            val now = System.currentTimeMillis()
+            if (now - lastCrash < 15000) url = START // dieselbe Seite stuerzt immer wieder ab: nicht endlos neu laden
+            lastCrash = now
+            toast("Die Seite wurde neu geladen (zu wenig Speicher oder Absturz).")
+        }
+        rebuild(t, url, null)
+    }
+
+    // Bei knappem Speicher lange unbenutzte Tabs entladen; sie laden beim Antippen wieder
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
+        val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+        if (am.isMusicActive) return // ein Tab koennte im Hintergrund abspielen
+        val keep = if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) 0 else 2
+        tabs.filter { it !== current && it.pending == null && !it.private && !it.lens && isReal(it.url) }
+            .sortedByDescending { it.lastUsed }.drop(keep)
+            .forEach { t -> val state = Bundle(); t.web.saveState(state); rebuild(t, t.url, state) }
     }
 
     private fun closeTab(tab: Tab) {
@@ -920,7 +1275,33 @@ class MainActivity : Activity() {
         if (current === tab) selectTab(tabs[minOf(i, tabs.size - 1)]) else updateCount()
     }
 
-    private fun updateCount() { tabCount.text = tabs.size.toString() }
+    private fun updateCount() {
+        val n = tabs.size.toString()
+        if (tabCount.text.toString() != n) { tabCount.text = n; Motion.pop(tabCount) }
+    }
+
+    private var topColor = BAR
+    private var topAnim: android.animation.ValueAnimator? = null
+    private fun tintTopBar(color: Int) {
+        topAnim?.cancel()
+        topAnim = android.animation.ValueAnimator.ofArgb(topColor, color).apply {
+            duration = 220
+            addUpdateListener { topColor = it.animatedValue as Int; topBar.setBackgroundColor(topColor) }
+            start()
+        }
+    }
+
+    private fun showProgress(p: Int) {
+        progress.animate().cancel()
+        if (p in 1..99) {
+            progress.alpha = 1f; progress.visibility = View.VISIBLE
+            progress.setProgress(p, true)
+        } else if (progress.visibility == View.VISIBLE) {
+            progress.setProgress(100, true)
+            progress.animate().alpha(0f).setStartDelay(160).setDuration(200)
+                .withEndAction { progress.visibility = View.INVISIBLE; progress.progress = 0 }.start()
+        }
+    }
 
     private fun updateAddress(tab: Tab) {
         updateSecure(tab)
@@ -1058,22 +1439,29 @@ class MainActivity : Activity() {
     // ---------- Lesezeichen / Verlauf (JSON in SharedPreferences: [{"t":Titel,"u":Adresse,"d":Zeit}]) ----------
     private fun prefs() = getSharedPreferences(if (profile == "Standard") "raphtor" else "raphtor_" + profile.replace(' ', '_'), MODE_PRIVATE)
 
+    private val listCache = HashMap<String, Pair<String, List<Triple<String, String, Long>>>>()
+    private val entryJson = HashMap<Triple<String, String, Long>, String>()
+
     private fun loadList(key: String): MutableList<Triple<String, String, Long>> {
+        val raw = prefs().getString(key, "[]") ?: "[]"
+        listCache[key]?.let { if (it.first == raw) return ArrayList(it.second) }
         val out = ArrayList<Triple<String, String, Long>>()
         try {
-            val a = org.json.JSONArray(prefs().getString(key, "[]"))
+            val a = org.json.JSONArray(raw)
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
                 out.add(Triple(o.optString("t"), o.getString("u"), o.optLong("d")))
             }
         } catch (e: Exception) { /* leer */ }
+        listCache[key] = raw to ArrayList(out)
         return out
     }
 
     private fun saveList(key: String, l: List<Triple<String, String, Long>>) {
-        val a = org.json.JSONArray()
-        l.forEach { a.put(org.json.JSONObject().put("t", it.first).put("u", it.second).put("d", it.third)) }
-        prefs().edit().putString(key, a.toString()).apply()
+        if (entryJson.size > 8000) entryJson.clear()
+        val raw = l.joinToString(",", "[", "]") { e -> entryJson.getOrPut(e) { org.json.JSONObject().put("t", e.first).put("u", e.second).put("d", e.third).toString() } }
+        listCache[key] = raw to ArrayList(l)
+        prefs().edit().putString(key, raw).apply()
     }
 
     private fun isReal(u: String) = u.startsWith("http://") || u.startsWith("https://")
@@ -1149,6 +1537,7 @@ class MainActivity : Activity() {
         return c
     }
 
+    @android.annotation.TargetApi(28) // Aufrufer pruefen die Android-Version (bioAvailable)
     private fun bioPrompt(title: String, cipher: Cipher, onOk: (Cipher) -> Unit) {
         val prompt = android.hardware.biometrics.BiometricPrompt.Builder(this).setTitle(title)
             .setNegativeButton("Abbrechen", mainExecutor) { _, _ -> }.build()
@@ -1776,9 +2165,10 @@ class MainActivity : Activity() {
             addView(TextView(this@MainActivity).apply { text = sym; setTextColor(TEXT); textSize = 19f; gravity = Gravity.CENTER })
             addView(TextView(this@MainActivity).apply { text = label; setTextColor(SUB); textSize = 10f; gravity = Gravity.CENTER })
             setOnClickListener { run(fn) }
+            Motion.touch(this, 12)
         }
         val icons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        icons.addView(symbol("\u2192", "Vorw\u00e4rts") { current?.web?.let { if (it.canGoForward()) it.goForward() } })
+        icons.addView(symbol("\u2192", "Vorw\u00e4rts") { navigate(1) })
         icons.addView(symbol(if (isBookmarked()) "\u2605" else "\u2606", "Merken") { toggleBookmark() })
         icons.addView(symbol("\u21BB", "Neu laden") { current?.web?.reload() })
         icons.addView(symbol("\u2197", "Teilen") {
@@ -1792,6 +2182,7 @@ class MainActivity : Activity() {
         fun line() = card.addView(View(this).apply { setBackgroundColor(0x22FFFFFF) }, LinearLayout.LayoutParams(-1, dp(1)).apply { setMargins(dp(8), dp(4), dp(8), dp(4)) })
         fun item(label: String, color: Int = TEXT, fn: () -> Unit) = card.addView(TextView(this).apply {
             text = label; setTextColor(color); textSize = 15f; setPadding(dp(14), dp(10), dp(14), dp(10)); setOnClickListener { run(fn) }
+            Motion.touch(this)
         })
         line()
         item("Neuer Tab") { newTab(START) }
@@ -1821,6 +2212,7 @@ class MainActivity : Activity() {
         val maxH = (resources.displayMetrics.heightPixels * 0.82).toInt()
         pop = android.widget.PopupWindow(sv, width, minOf(card.measuredHeight, maxH), true).apply {
             elevation = dp(12).toFloat(); isOutsideTouchable = true
+            animationStyle = R.style.PopupMotion
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         }
         pop.showAsDropDown(menuBtn, -(width - dp(44)), -dp(4))
@@ -2242,6 +2634,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
 
     private fun askUnlock() = deviceAuth("Private Tabs entsperren") { privUnlocked = true; updatePrivLock() }
 
+    @android.annotation.TargetApi(28)
     private fun deviceAuth(title: String, onOk: () -> Unit) {
         if (Build.VERSION.SDK_INT < 29) { toast("Dafür ist Android 10 oder neuer nötig"); return }
         if (authBusy) return
@@ -2347,6 +2740,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     private fun showFind() {
         closeOverlay()
         findBar.visibility = View.VISIBLE
+        Motion.appear(findBar, -dp(12).toFloat(), 180)
         findInput.setText(""); findCount.text = ""
         findInput.requestFocus()
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(findInput, 0)
@@ -2540,10 +2934,11 @@ else{sessionStorage.setItem(k,"1");f.submit();}
             if (r.sub.isNotEmpty()) col.addView(TextView(this).apply { text = r.sub; setTextColor(SUB); textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
             row.addView(col)
             row.setOnClickListener { address.clearFocus(); hideKeyboard(); go(r.target) }
+            Motion.touch(row, 0)
             sugBox.addView(row)
         }
         sugScroll.layoutParams = (sugScroll.layoutParams as FrameLayout.LayoutParams).apply { height = -2 }
-        sugScroll.visibility = View.VISIBLE
+        if (sugScroll.visibility != View.VISIBLE) { sugScroll.visibility = View.VISIBLE; Motion.appear(sugScroll, -dp(10).toFloat(), 160) }
     }
 
     private fun showSettings() = menu("Einstellungen", listOf(
@@ -2596,7 +2991,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         if (address.hasFocus()) { address.clearFocus(); hideKeyboard(); return }
         val t = current
         when {
-            t != null && t.web.canGoBack() -> t.web.goBack()
+            t != null && t.web.canGoBack() -> navigate(-1)
             tabs.size > 1 && t != null -> closeTab(t)
             else -> super.onBackPressed()
         }
