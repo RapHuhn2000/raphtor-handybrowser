@@ -52,10 +52,10 @@ private const val SUB = 0xFFB9B3D6.toInt()
 private const val ACCENT_LIGHT = 0xFFA18BFF.toInt()
 private const val PRIV_BG = 0xFF2A1445.toInt()
 private const val PRIV_LINE = 0xFFB98CFF.toInt()
+private const val PRIV_PROFILE = "RaphtorPrivat"
 private const val ERR_TITLE = "Seite nicht erreichbar"
 
 class Tab(val web: WebView, val private: Boolean = false) {
-    val cleanHosts = HashSet<String>()
     var title: String = "Neuer Tab"
     var url: String = START
     var thumb: Bitmap? = null
@@ -91,6 +91,7 @@ class MainActivity : Activity() {
     private lateinit var sugBox: LinearLayout
     private lateinit var sugScroll: ScrollView
     private var sugGen = 0
+    private val privHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val sugHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var lastAutoTry = 0L
     private lateinit var overlayHost: FrameLayout
@@ -153,11 +154,25 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (leftAt > 0) { checkLock(true); leftAt = 0 }
+        lastTouch = System.currentTimeMillis()
+        lockHandler.removeCallbacks(lockCheck); lockHandler.postDelayed(lockCheck, 20000)
         autoSync()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        leftAt = System.currentTimeMillis()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (customView != null && Build.VERSION.SDK_INT < 31) enterPip()
     }
 
     override fun onPause() {
         super.onPause()
+        lockHandler.removeCallbacks(lockCheck)
         saveTabs(false)
     }
 
@@ -467,6 +482,7 @@ class MainActivity : Activity() {
 
     // ---------- Wischen vom Rand: links = zurueck, rechts = vor ----------
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        lastTouch = System.currentTimeMillis()
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && address.hasFocus()) {
             fun inside(v: View): Boolean {
                 if (v.visibility != View.VISIBLE) return false
@@ -579,6 +595,7 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(priv: Boolean = false): WebView {
         val w = WebView(this)
+        if (priv) androidx.webkit.WebViewCompat.setProfile(w, PRIV_PROFILE) // eigener, getrennter Speicher wie Chrome-Inkognito
         w.setBackgroundColor(BG)
         w.settings.apply {
             javaScriptEnabled = true
@@ -598,7 +615,7 @@ class MainActivity : Activity() {
                 forceDark = WebSettings.FORCE_DARK_ON
             }
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        (if (priv) androidx.webkit.ProfileStore.getInstance().getOrCreateProfile(PRIV_PROFILE).cookieManager else CookieManager.getInstance()).setAcceptThirdPartyCookies(w, true)
         w.setFindListener { ord, num, _ ->
             if (w === current?.web) findCount.text = if (findInput.text.isEmpty()) "" else if (num == 0) "0" else "${ord + 1}/$num"
         }
@@ -632,6 +649,10 @@ class MainActivity : Activity() {
     }
 
     private fun newTab(url: String, select: Boolean = true, priv: Boolean = false): Tab {
+        if (priv && !privSupported()) {
+            toast("Private Tabs werden von der WebView dieses Handys nicht unterstützt (bitte „Android System WebView“ aktualisieren).")
+            return current ?: tabs.firstOrNull() ?: newTab(START)
+        }
         val w = createWebView(priv)
         val tab = Tab(w, priv)
         tab.url = url
@@ -640,7 +661,6 @@ class MainActivity : Activity() {
                 val u = req.url
                 val s = u.scheme ?: return false
                 if ((s == "http" || s == "https") && phishGuard(u.toString())) return true
-                if (s == "http" || s == "https") trackHost(tab, u.toString())
                 if (s == "http" || s == "https" || s == "file" || s == "content" || s == "about" || s == "data" || s == "blob") return false
                 try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (e: Exception) { /* keine passende App */ }
                 return true
@@ -663,7 +683,6 @@ class MainActivity : Activity() {
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 applyDark(view, Uri.parse(url).host)
                 tab.url = url
-                trackHost(tab, url)
                 if (tab === current) updateAddress(tab)
             }
             override fun onPageFinished(view: WebView, url: String) {
@@ -716,10 +735,12 @@ class MainActivity : Activity() {
                 customView = view; customCallback = cb
                 (window.decorView as ViewGroup).addView(view, ViewGroup.LayoutParams(-1, -1))
                 view.setBackgroundColor(Color.BLACK)
+                try { setPictureInPictureParams(pipParams(true)) } catch (e: Exception) { /* ohne Bild-in-Bild */ }
             }
             override fun onHideCustomView() {
                 customView?.let { (window.decorView as ViewGroup).removeView(it) }
                 customView = null; customCallback?.onCustomViewHidden(); customCallback = null
+                try { setPictureInPictureParams(pipParams(false)) } catch (e: Exception) { /* egal */ }
             }
         }
         tabs.add(tab)
@@ -747,8 +768,9 @@ class MainActivity : Activity() {
         if (i < 0) return
         tabs.removeAt(i)
         (tab.web.parent as? ViewGroup)?.removeView(tab.web)
-        if (tab.private) { purgeTabHosts(tab); tab.web.clearHistory(); tab.web.clearFormData(); if (tabs.none { it.private }) tab.web.clearCache(true) }
+        if (tab.private) { tab.web.clearHistory(); tab.web.clearFormData() }
         tab.web.destroy()
+        if (tab.private && tabs.none { it.private }) dropPrivateProfile()
         if (tabs.isEmpty()) { newTab(START); return }
         if (current === tab) selectTab(tabs[minOf(i, tabs.size - 1)]) else updateCount()
     }
@@ -858,10 +880,11 @@ class MainActivity : Activity() {
 
     private fun startDownload(url: String, ua: String?, mime: String?, name: String) {
         try {
+            val cm = if (current?.private == true && privSupported()) androidx.webkit.ProfileStore.getInstance().getOrCreateProfile(PRIV_PROFILE).cookieManager else CookieManager.getInstance()
             val r = DownloadManager.Request(Uri.parse(url))
                 .setMimeType(mime)
                 .addRequestHeader("User-Agent", ua ?: "")
-                .addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url) ?: "")
+                .addRequestHeader("Cookie", cm.getCookie(url) ?: "")
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
             myDownloads.add((getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(r))
@@ -1567,6 +1590,8 @@ class MainActivity : Activity() {
         item("Neuer privater Tab") { newTab(START, true, true) }
         item("Auf Seite suchen") { showFind() }
         item("Seite übersetzen") { translatePage() }
+        item("Bild-in-Bild (Video klein weiterschauen)") { startPip() }
+        item("Video / Audio dieser Seite laden") { pageMedia() }
         val curHost = try { Uri.parse(current?.web?.url ?: "").host } catch (e: Exception) { null }
         if (curHost != null) item("Dunkelmodus hier: " + (if (curHost in noDark()) "aus" else "an")) { toggleDark(curHost) }
         item("Lesezeichen") { showList("Lesezeichen", "bookmarks", "Alle l\u00f6schen") }
@@ -1719,51 +1744,97 @@ class MainActivity : Activity() {
         } catch (e: Exception) { toast("Speichern fehlgeschlagen") }
     }
 
-    // ---------- Privater Tab: kein Verlauf, kein Cache, keine Sitzung; Cookies/Daten neuer Seiten werden beim Schliessen entfernt ----------
-    private fun trackHost(tab: Tab, url: String) {
-        if (!tab.private) return
-        val h = Uri.parse(url).host ?: return
-        if (h in tab.cleanHosts) return
-        val known = tabs.any { it.private && h in it.cleanHosts }
-        // Seiten, die schon vorher Cookies hatten (normale Tabs), bleiben unberuehrt
-        if (!known && !CookieManager.getInstance().getCookie(url).isNullOrEmpty()) return
-        tab.cleanHosts.add(h)
-        val g = globalPrefs()
-        g.edit().putStringSet("privhosts", HashSet(g.getStringSet("privhosts", emptySet()) ?: emptySet()).apply { add(h) }).apply()
-    }
+    // ---------- Privater Tab: eigenes WebView-Profil (getrennter Speicher, wird beim Schliessen geloescht) ----------
+    private fun privSupported() = androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.MULTI_PROFILE)
 
-    private fun purgeHosts(hosts: Collection<String>) {
-        val cm = CookieManager.getInstance()
-        for (h in hosts) {
-            for (u in listOf("https://$h", "http://$h")) {
-                val c = cm.getCookie(u) ?: continue
-                val parts = h.split('.')
-                for (cookie in c.split(";")) {
-                    val n = cookie.substringBefore("=").trim()
-                    if (n.isEmpty()) continue
-                    cm.setCookie(u, "$n=; Max-Age=0; Path=/")
-                    for (i in 0 until parts.size - 1) cm.setCookie(u, "$n=; Max-Age=0; Path=/; Domain=" + parts.drop(i).joinToString("."))
-                }
-            }
-            android.webkit.WebStorage.getInstance().deleteOrigin("https://$h")
-            android.webkit.WebStorage.getInstance().deleteOrigin("http://$h")
-        }
-        cm.flush()
-    }
-
-    private fun purgeTabHosts(tab: Tab) {
-        val mine = tab.cleanHosts.filter { h -> tabs.none { it !== tab && it.private && h in it.cleanHosts } }
-        purgeHosts(mine)
-        val g = globalPrefs()
-        g.edit().putStringSet("privhosts", HashSet(g.getStringSet("privhosts", emptySet()) ?: emptySet()).apply { removeAll(mine.toSet()) }).apply()
+    private fun dropPrivateProfile() {
+        if (!privSupported()) return
+        fun tryDelete(): Boolean = try { androidx.webkit.ProfileStore.getInstance().deleteProfile(PRIV_PROFILE); true } catch (e: Exception) { false }
+        if (tryDelete()) return
+        // WebView gibt das Profil teils erst kurz nach dem Schliessen frei
+        privHandler.postDelayed({ if (tabs.none { it.private }) tryDelete() }, 1500)
+        privHandler.postDelayed({ if (tabs.none { it.private }) tryDelete() }, 6000)
     }
 
     // Reste eines frueheren Starts (App im Hintergrund beendet) aufraeumen
     private fun sweepPrivate() {
-        val g = globalPrefs()
-        val hs = g.getStringSet("privhosts", null) ?: return
-        if (hs.isNotEmpty()) purgeHosts(hs.toList())
-        g.edit().remove("privhosts").apply()
+        if (!privSupported()) return
+        try { androidx.webkit.ProfileStore.getInstance().deleteProfile(PRIV_PROFILE) } catch (e: Exception) { /* gab keins */ }
+    }
+
+    // ---------- Tresor automatisch sperren ----------
+    private var leftAt = 0L
+    private var lastTouch = System.currentTimeMillis()
+    private val lockHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val lockCheck = object : Runnable {
+        override fun run() { checkLock(false); lockHandler.postDelayed(this, 20000) }
+    }
+
+    private fun lockMinutes() = prefs().getInt("vaultlock", 5)
+
+    private fun lockLabel() = when (lockMinutes()) { 0 -> "beim App-Wechsel"; 1 -> "nach 1 Min."; 5 -> "nach 5 Min."; 15 -> "nach 15 Min."; else -> "nie" }
+
+    private fun checkLock(resumed: Boolean) {
+        if (!Vault.isUnlocked()) return
+        val m = lockMinutes()
+        if (m < 0) return
+        val now = System.currentTimeMillis()
+        val expired = if (resumed) (m == 0 || now - leftAt > m * 60_000L) else (m > 0 && now - lastTouch > m * 60_000L)
+        if (expired) { Vault.lock(); toast("Tresor wurde automatisch gesperrt") }
+    }
+
+    private fun chooseLock() {
+        val keys = intArrayOf(0, 1, 5, 15, -1)
+        var sel = keys.indexOf(lockMinutes()).coerceAtLeast(0)
+        darkDialog().setTitle("Tresor automatisch sperren")
+            .setSingleChoiceItems(arrayOf("Sofort beim App-Wechsel", "Nach 1 Minute ohne Bedienung", "Nach 5 Minuten", "Nach 15 Minuten", "Nie"), sel) { _, i -> sel = i }
+            .setPositiveButton("OK") { _, _ -> prefs().edit().putInt("vaultlock", keys[sel]).apply() }
+            .setNegativeButton("Abbrechen", null).show()
+    }
+
+    // ---------- Bild-in-Bild ----------
+    private fun pipParams(auto: Boolean): android.app.PictureInPictureParams {
+        val b = android.app.PictureInPictureParams.Builder().setAspectRatio(android.util.Rational(16, 9))
+        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(auto)
+        return b.build()
+    }
+
+    private fun enterPip() {
+        try { enterPictureInPictureMode(pipParams(false)) } catch (e: Exception) { toast("Bild-in-Bild ist nicht möglich") }
+    }
+
+    private fun startPip() {
+        if (customView != null) { enterPip(); return }
+        current?.web?.evaluateJavascript("(function(){var v=document.querySelector('video');if(!v)return 'none';try{v.requestFullscreen();return 'ok'}catch(e){return 'err'}})()") { r ->
+            if (r != null && r.contains("none")) toast("Auf dieser Seite gibt es kein Video")
+        }
+        privHandler.postDelayed({
+            if (customView != null) enterPip()
+            else toast("Starte das Video im Vollbild (Vollbild-Taste im Player). Danach wechselt es mit der Home-Geste automatisch in Bild-in-Bild.")
+        }, 800)
+    }
+
+    // ---------- Videos und Audio der Seite laden ----------
+    private fun pageMedia() {
+        val w = current?.web ?: return
+        val js = "(function(){var o=[];document.querySelectorAll('video,audio').forEach(function(m){var s=m.currentSrc||m.src||'';if(!s){var so=m.querySelector('source');if(so)s=so.src||''}if(s)o.push(m.tagName.toLowerCase()+'|'+s)});return JSON.stringify(o)})()"
+        w.evaluateJavascript(js) { r ->
+            val list = ArrayList<Pair<String, String>>()
+            try {
+                val str = org.json.JSONTokener(r ?: "\"[]\"").nextValue() as? String ?: "[]"
+                val a = org.json.JSONArray(str)
+                for (i in 0 until a.length()) { val p = a.getString(i); list.add(p.substringBefore("|") to p.substringAfter("|")) }
+            } catch (e: Exception) { /* leer */ }
+            val uniq = list.distinctBy { it.second }
+            val usable = uniq.filter { isReal(it.second) }
+            when {
+                usable.isEmpty() -> toast(if (uniq.isEmpty()) "Kein Video oder Audio auf dieser Seite gefunden" else "Diese Medien werden als Datenstrom geliefert und lassen sich nicht direkt laden.")
+                usable.size == 1 -> saveMedia(usable[0].second, w.settings.userAgentString)
+                else -> menu("Welches laden?", usable.mapIndexed { i, m ->
+                    ((if (m.first == "audio") "Audio " else "Video ") + (i + 1) + " \u00B7 " + (Uri.parse(m.second).host ?: "")) to { saveMedia(m.second, w.settings.userAgentString) }
+                })
+            }
+        }
     }
 
     // ---------- Suchen auf der Seite ----------
@@ -1988,6 +2059,7 @@ class MainActivity : Activity() {
         "Seiten ohne Speichern-Angebot zurücksetzen (" + neverList().size + ")" to { prefs().edit().remove("neversave").apply(); toast("Zurückgesetzt") },
         "Seiten-Berechtigungen" to { showSitePerms() },
         "Profil: $profile" to { showProfiles() },
+        "Tresor automatisch sperren: " + lockLabel() to { chooseLock() },
         "Tresor-Fingerabdruck: " + (if (bioKey() != null) "an" else "aus") to { bioToggle() },
         "Tresor vom PC importieren" to { importVault() },
         "Nach Updates suchen (Version " + installedVersion() + ")" to { checkUpdate(true) }
