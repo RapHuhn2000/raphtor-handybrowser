@@ -50,6 +50,9 @@ private const val ACCENT = 0xFF7C5CFF.toInt()
 private const val TEXT = 0xFFF2F2F8.toInt()
 private const val SUB = 0xFFB9B3D6.toInt()
 private const val ACCENT_LIGHT = 0xFFA18BFF.toInt()
+private const val PRIV_BG = 0xFF2A1445.toInt()
+private const val PRIV_LINE = 0xFFB98CFF.toInt()
+private const val ERR_TITLE = "Seite nicht erreichbar"
 
 class Tab(val web: WebView, val private: Boolean = false) {
     val cleanHosts = HashSet<String>()
@@ -322,7 +325,7 @@ class MainActivity : Activity() {
 
     private fun tabCard(t: Tab, thumbH: Int): FrameLayout {
         val card = FrameLayout(this).apply {
-            background = flat(BAR, 14).also { if (t === current) it.setStroke(dp(2), ACCENT) }
+            background = flat(if (t.private) PRIV_BG else BAR, 14).also { if (t === current) it.setStroke(dp(2), ACCENT) else if (t.private) it.setStroke(dp(1), PRIV_LINE) }
             clipToOutline = true
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -342,20 +345,20 @@ class MainActivity : Activity() {
     private fun tabsBody(): View {
         val mode = globalPrefs().getString("tabview", "raster")
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(10), dp(10), dp(24)) }
-        when (mode) {
-            "raster" -> tabs.chunked(2).forEach { pair ->
+        fun section(list: List<Tab>) { when (mode) {
+            "raster" -> list.chunked(2).forEach { pair ->
                 val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 pair.forEach { t -> row.addView(tabCard(t, dp(200)), LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(5), dp(5), dp(5), dp(5)) }) }
                 if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
                 box.addView(row, LinearLayout.LayoutParams(-1, -2))
             }
-            "karten" -> tabs.forEachIndexed { i, t ->
+            "karten" -> list.forEachIndexed { i, t ->
                 val h = dp(270)
                 box.addView(tabCard(t, h - dp(36)), LinearLayout.LayoutParams(-1, h).apply { if (i > 0) topMargin = -dp(195) })
             }
-            else -> tabs.forEach { t ->
+            else -> list.forEach { t ->
                 val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(8), dp(4), dp(8))
-                    background = flat(BAR, 12).also { if (t === current) it.setStroke(dp(2), ACCENT) } }
+                    background = flat(if (t.private) PRIV_BG else BAR, 12).also { if (t === current) it.setStroke(dp(2), ACCENT) else if (t.private) it.setStroke(dp(1), PRIV_LINE) } }
                 row.addView(thumbView(t), LinearLayout.LayoutParams(dp(64), dp(80)))
                 val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(4), 0); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
                 col.addView(TextView(this).apply { text = tabTitle(t); setTextColor(TEXT); textSize = 15f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
@@ -365,13 +368,21 @@ class MainActivity : Activity() {
                 row.setOnClickListener { selectTab(t); closeOverlay() }
                 box.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
             }
+        } }
+        fun header(txt: String, color: Int) = box.addView(TextView(this).apply {
+            text = txt; setTextColor(color); textSize = 13f; setTypeface(typeface, Typeface.BOLD); setPadding(dp(6), dp(10), dp(6), dp(2))
+        })
+        val normal = tabs.filter { !it.private }; val priv = tabs.filter { it.private }
+        if (priv.isEmpty()) section(normal) else {
+            if (normal.isNotEmpty()) { header("Normale Tabs (${normal.size})", ACCENT_LIGHT); section(normal) }
+            header("\uD83D\uDD76 Private Tabs (${priv.size})", PRIV_LINE); section(priv)
         }
         return ScrollView(this).apply { addView(box) }
     }
 
     private fun showTabs() {
         current?.let { capture(it) }
-        showOverlay("Tabs (${tabs.size})", tabsBody(), listOf("+ Neuer Tab" to { closeOverlay(); newTab(START) }))
+        showOverlay("Tabs (${tabs.size})", tabsBody(), listOf("+ Neuer Tab" to { closeOverlay(); newTab(START) }, "+ Privat" to { closeOverlay(); newTab(START, true, true) }))
     }
 
     private fun tabViewLabel() = when (globalPrefs().getString("tabview", "raster")) { "karten" -> "Karten"; "raster" -> "Raster"; else -> "Liste" }
@@ -456,6 +467,18 @@ class MainActivity : Activity() {
 
     // ---------- Wischen vom Rand: links = zurueck, rechts = vor ----------
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && address.hasFocus()) {
+            fun inside(v: View): Boolean {
+                if (v.visibility != View.VISIBLE) return false
+                val loc = IntArray(2); v.getLocationOnScreen(loc)
+                return ev.rawX >= loc[0] && ev.rawX <= loc[0] + v.width && ev.rawY >= loc[1] && ev.rawY <= loc[1] + v.height
+            }
+            if (!inside(address) && !inside(sugScroll)) {
+                topBar.isFocusableInTouchMode = true
+                topBar.requestFocus(); hideKeyboard(); sugScroll.visibility = View.GONE
+                current?.let { updateAddress(it) }
+            }
+        }
         if (overlayView == null) when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val w = resources.displayMetrics.widthPixels
@@ -575,13 +598,13 @@ class MainActivity : Activity() {
                 forceDark = WebSettings.FORCE_DARK_ON
             }
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(w, false)
-        if (priv) w.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
         w.setFindListener { ord, num, _ ->
             if (w === current?.web) findCount.text = if (findInput.text.isEmpty()) "" else if (num == 0) "0" else "${ord + 1}/$num"
         }
         // Langes Druecken auf Link oder Bild (nicht auf der Startseite, dort gilt das Kachel-Menue)
-        w.setOnLongClickListener {
+        val ctxOk = ctxSetup(w, priv)
+        if (!ctxOk) w.setOnLongClickListener {
             if ((w.url ?: "").startsWith("file:")) return@setOnLongClickListener false
             val r = w.hitTestResult
             when (r.type) {
@@ -629,14 +652,23 @@ class MainActivity : Activity() {
                 }
                 return null
             }
+            override fun onReceivedError(view: WebView, req: WebResourceRequest, err: android.webkit.WebResourceError) {
+                if (!req.isForMainFrame || err.errorCode == ERROR_UNKNOWN) return
+                showErrorPage(view, req.url.toString(), err.description?.toString() ?: "Unbekannter Fehler")
+            }
+            override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, error: android.net.http.SslError) {
+                handler.cancel()
+                showErrorPage(view, error.url ?: (view.url ?: ""), "Das Sicherheitszertifikat der Seite ist ungültig oder abgelaufen. Aus Sicherheitsgründen wird die Seite nicht geöffnet.")
+            }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                applyDark(view, Uri.parse(url).host)
                 tab.url = url
                 trackHost(tab, url)
                 if (tab === current) updateAddress(tab)
             }
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
-                if (!tab.private) addHistory(view.title ?: tab.title, url)
+                if (!tab.private && view.title != ERR_TITLE) addHistory(view.title ?: tab.title, url)
                 refresher.isRefreshing = false
                 if (pwSuggest() && !tab.private) view.evaluateJavascript(PW_JS, null) // Rueckfall, falls das Start-Skript nicht unterstuetzt wird
                 if (tab === current) { updateAddress(tab); progress.visibility = View.INVISIBLE }
@@ -706,7 +738,6 @@ class MainActivity : Activity() {
         progress.visibility = View.INVISIBLE
         topBar.setBackgroundColor(if (tab.private) 0xFF2A1445.toInt() else BAR)
         address.hint = if (tab.private) "Privater Tab – mit Google suchen" else "Mit Google suchen oder Adresse eingeben"
-        if (tab.private) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         hideFind()
         updateAddress(tab); updateCount()
     }
@@ -716,7 +747,7 @@ class MainActivity : Activity() {
         if (i < 0) return
         tabs.removeAt(i)
         (tab.web.parent as? ViewGroup)?.removeView(tab.web)
-        if (tab.private) { purgeTabHosts(tab); tab.web.clearHistory(); tab.web.clearFormData() }
+        if (tab.private) { purgeTabHosts(tab); tab.web.clearHistory(); tab.web.clearFormData(); if (tabs.none { it.private }) tab.web.clearCache(true) }
         tab.web.destroy()
         if (tabs.isEmpty()) { newTab(START); return }
         if (current === tab) selectTab(tabs[minOf(i, tabs.size - 1)]) else updateCount()
@@ -1536,6 +1567,8 @@ class MainActivity : Activity() {
         item("Neuer privater Tab") { newTab(START, true, true) }
         item("Auf Seite suchen") { showFind() }
         item("Seite übersetzen") { translatePage() }
+        val curHost = try { Uri.parse(current?.web?.url ?: "").host } catch (e: Exception) { null }
+        if (curHost != null) item("Dunkelmodus hier: " + (if (curHost in noDark()) "aus" else "an")) { toggleDark(curHost) }
         item("Lesezeichen") { showList("Lesezeichen", "bookmarks", "Alle l\u00f6schen") }
         item("Verlauf") { showHistory() }
         item("Downloads") { showDownloads() }
@@ -1555,6 +1588,135 @@ class MainActivity : Activity() {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         }
         pop.showAsDropDown(menuBtn, -(width - dp(44)), -dp(4))
+    }
+
+    // ---------- Dunkelmodus pro Seite (falls eine Seite dadurch schwarz bleibt) ----------
+    private fun noDark(): Set<String> = prefs().getStringSet("nodark", emptySet()) ?: emptySet()
+
+    private fun applyDark(w: WebView, host: String?) {
+        val on = host == null || host !in noDark()
+        if (Build.VERSION.SDK_INT >= 33) w.settings.isAlgorithmicDarkeningAllowed = on
+        else if (Build.VERSION.SDK_INT >= 29) {
+            @Suppress("DEPRECATION")
+            w.settings.forceDark = if (on) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+        }
+    }
+
+    private fun toggleDark(host: String) {
+        val set = HashSet(noDark())
+        if (!set.remove(host)) set.add(host)
+        prefs().edit().putStringSet("nodark", set).apply()
+        current?.web?.let { applyDark(it, host); it.reload() }
+        toast("Dunkelmodus für $host: " + (if (host in set) "aus" else "an"))
+    }
+
+    // ---------- Fehlerseite statt leerer Seite ----------
+    private fun showErrorPage(view: WebView, url: String, reason: String) {
+        val u = android.text.TextUtils.htmlEncode(url); val r = android.text.TextUtils.htmlEncode(reason)
+        val html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>$ERR_TITLE</title></head>" +
+            "<body style='background:#14121f;color:#f2f2f8;font-family:sans-serif;padding:28px'>" +
+            "<h2>Seite nicht erreichbar</h2><p style='color:#b9b3d6;word-break:break-all'>$u</p><p>$r</p>" +
+            "<p><a href='$u' style='display:inline-block;background:#7c5cff;color:#fff;padding:12px 22px;border-radius:12px;text-decoration:none'>Erneut versuchen</a></p></body></html>"
+        view.loadDataWithBaseURL(url, html, "text/html", "utf-8", url)
+    }
+
+    // ---------- Langes Druecken auf Link / Bild / Video / Audio ----------
+    private val CTX_JS = """
+(function(){
+ if (window.__raphCtx || location.protocol === 'file:') return; window.__raphCtx = 1;
+ function abs(u){ try { return new URL(u, document.baseURI).href; } catch(e) { return ''; } }
+ document.addEventListener('contextmenu', function(ev){
+  try {
+   if (!ev.isTrusted) return;
+   var nodes = (ev.composedPath ? ev.composedPath() : [ev.target]).slice(0, 25);
+   if (document.elementsFromPoint) nodes = nodes.concat(document.elementsFromPoint(ev.clientX, ev.clientY).slice(0, 12));
+   var r = {link:'', img:'', media:'', kind:''};
+   for (var i = 0; i < nodes.length; i++) {
+    var n = nodes[i]; if (!n || n.nodeType !== 1) continue; var t = n.tagName;
+    if (!r.link && t === 'A' && n.href) r.link = n.href;
+    if (!r.img && t === 'IMG') r.img = n.currentSrc || n.src || '';
+    if (!r.media && (t === 'VIDEO' || t === 'AUDIO')) {
+     r.kind = t.toLowerCase();
+     var src = n.currentSrc || n.src || '';
+     if (!src) { var so = n.querySelector('source'); if (so) src = so.src || ''; }
+     r.media = src || ' ';
+     if (t === 'VIDEO' && !r.img && n.poster) r.img = abs(n.poster);
+    }
+    if (!r.img) { var bg = getComputedStyle(n).backgroundImage; var m = /url\(["']?([^"')]+)["']?\)/.exec(bg || ''); if (m && m[1].indexOf('data:image/svg') !== 0) r.img = abs(m[1]); }
+   }
+   if (r.link || r.img || r.media) window.RaphtorCtx.postMessage(JSON.stringify(r));
+  } catch(e) {}
+ }, true);
+})();
+"""
+
+    private fun ctxSetup(w: WebView, priv: Boolean): Boolean {
+        if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER) ||
+            !androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) return false
+        return try {
+            androidx.webkit.WebViewCompat.addWebMessageListener(w, "RaphtorCtx", setOf("*")) { _, message, _, _, _ ->
+                try {
+                    val o = org.json.JSONObject(message.data ?: return@addWebMessageListener)
+                    ctxMenu(o.optString("link"), o.optString("img"), o.optString("media").trim(), o.optString("kind"), priv, w)
+                } catch (e: Exception) { /* ungueltig */ }
+            }
+            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, CTX_JS, setOf("*"))
+            true
+        } catch (e: Exception) { false }
+    }
+
+    private fun ctxMenu(link: String, img: String, media: String, kind: String, priv: Boolean, w: WebView) {
+        val ua = w.settings.userAgentString
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        if (media.isNotEmpty()) {
+            val what = if (kind == "audio") "Audio" else "Video"
+            items.add("$what herunterladen" to { saveMedia(media, ua) })
+            if (isReal(media)) items.add("$what-Adresse kopieren" to { copyText(what, media) })
+        }
+        if (img.isNotEmpty()) {
+            items.add("Bild herunterladen" to { saveMedia(img, ua) })
+            if (isReal(img)) {
+                items.add("Bild in neuem Tab öffnen" to { newTab(img, true, priv) })
+                items.add("Bildadresse kopieren" to { copyText("Bild", img) })
+            }
+        }
+        if (link.isNotEmpty() && isReal(link)) {
+            items.add("Link in neuem Tab öffnen" to { newTab(link, true, priv) })
+            items.add("Link in privatem Tab öffnen" to { newTab(link, true, true) })
+            items.add("Link kopieren" to { copyText("Link", link) })
+            items.add("Link teilen" to { shareText(link) })
+        }
+        if (items.isEmpty()) return
+        runOnUiThread { menu((media.ifEmpty { img.ifEmpty { link } }).take(70), items) }
+    }
+
+    private fun saveMedia(url: String, ua: String?) {
+        when {
+            isReal(url) && !Regex("\\.(m3u8|mpd)(\\?.*)?$", RegexOption.IGNORE_CASE).containsMatchIn(url) -> download(url, ua, null, null)
+            url.startsWith("data:") -> saveDataUrl(url)
+            url.startsWith("blob:") -> toast("Dieses Medium wird von der Seite als Datenstrom geliefert und lässt sich so nicht direkt laden.")
+            else -> toast("Dieses Medium lässt sich nicht direkt laden (Streaming).")
+        }
+    }
+
+    private fun saveDataUrl(url: String) {
+        try {
+            val m = Regex("^data:([\\w/+.-]+);base64,(.*)$", RegexOption.DOT_MATCHES_ALL).matchEntire(url) ?: throw Exception("Format")
+            val mime = m.groupValues[1]
+            val bytes = android.util.Base64.decode(m.groupValues[2], android.util.Base64.DEFAULT)
+            val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
+            val name = "raphtor-" + System.currentTimeMillis() + "." + ext
+            if (Build.VERSION.SDK_INT >= 29) {
+                val cv = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name); put(android.provider.MediaStore.Downloads.MIME_TYPE, mime)
+                }
+                val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: throw Exception("Speichern")
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            } else {
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name).writeBytes(bytes)
+            }
+            Toast.makeText(this, "Gespeichert: $name", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) { toast("Speichern fehlgeschlagen") }
     }
 
     // ---------- Privater Tab: kein Verlauf, kein Cache, keine Sitzung; Cookies/Daten neuer Seiten werden beim Schliessen entfernt ----------
