@@ -53,6 +53,10 @@ private const val ACCENT_LIGHT = 0xFFA18BFF.toInt()
 private const val PRIV_BG = 0xFF2A1445.toInt()
 private const val PRIV_LINE = 0xFFB98CFF.toInt()
 private const val PRIV_PROFILE = "RaphtorPrivat"
+const val ACT_SEARCH = "de.raphtor.browser.SEARCH"
+const val ACT_VOICE = "de.raphtor.browser.VOICE"
+const val ACT_LENS = "de.raphtor.browser.LENS"
+private val TRACK_PARAMS = setOf("fbclid", "gclid", "gclsrc", "dclid", "msclkid", "mc_eid", "mc_cid", "igshid", "yclid", "twclid", "_hsenc", "_hsmi", "mkt_tok", "vero_id", "wickedid", "oly_enc_id", "oly_anon_id", "ttclid", "li_fat_id")
 private const val ERR_TITLE = "Seite nicht erreichbar"
 
 class Tab(val web: WebView, val private: Boolean = false) {
@@ -60,6 +64,7 @@ class Tab(val web: WebView, val private: Boolean = false) {
     var title: String = "Neuer Tab"
     var url: String = START
     var thumb: Bitmap? = null
+    var lens = false   // Kamerasuche: Zwischenseite nach dem Ergebnis aus dem Zurueck-Verlauf nehmen
 }
 
 /** Beendet den Hauptprozess und startet die App neu (noetig zum Profilwechsel, da WebView-Daten pro Prozess festliegen). */
@@ -83,6 +88,9 @@ class MainActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var tabCount: TextView
     private lateinit var menuBtn: TextView
+    private lateinit var secureIcon: TextView
+    private var lensFile: File? = null
+    companion object { @JvmStatic var stopMedia: (() -> Unit)? = null }
     private lateinit var topBar: LinearLayout
     private lateinit var findBar: LinearLayout
     private lateinit var findInput: EditText
@@ -112,6 +120,9 @@ class MainActivity : Activity() {
         if (File(filesDir, "debug.flag").exists()) WebView.setWebContentsDebuggingEnabled(true)
         buildUi()
         sweepPrivate()
+        Downloads.init(this)
+        Downloads.onCheck = { i -> runOnUiThread { checkDialog(i) } }
+        stopMedia = { runOnUiThread { tabs.forEach { it.web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(m){m.pause()})", null) } } }
         Blocker.enabled = prefs().getBoolean("adblock", true)
         Vault.init(if (profile == "Standard") filesDir else File(filesDir, "profile_" + profile.replace(' ', '_')).apply { mkdirs() })
         val saved = prefs().getString("tabs", null)
@@ -128,6 +139,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopMedia = null
+        Downloads.onCheck = null
         try { unregisterReceiver(dlReceiver) } catch (e: Exception) { /* egal */ }
         super.onDestroy()
     }
@@ -143,6 +156,14 @@ class MainActivity : Activity() {
             Intent.ACTION_VIEW -> i.data?.let { newTab(it.toString()) }
             Intent.ACTION_SEND -> openText(i.getStringExtra(Intent.EXTRA_TEXT))
             Intent.ACTION_PROCESS_TEXT -> openText(i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString())
+            ACT_SEARCH -> { setIntent(Intent()); address.postDelayed({ address.requestFocus(); (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(address, 0) }, 400) }
+            ACT_VOICE -> { setIntent(Intent()); startVoice() }
+            ACT_LENS -> { setIntent(Intent()); takeLensPhoto() }
+            ACT_DL_RESUME -> { val id = i.getIntExtra("dl", -1); setIntent(Intent()); Downloads.resume(this, id); showDownloads() }
+            ACT_DL_SHOW -> {
+                val id = i.getIntExtra("dl", -1); setIntent(Intent()); showDownloads()
+                Downloads.items.firstOrNull { it.id == id && it.state == DL_CHECK }?.let { checkDialog(it) }
+            }
         }
     }
 
@@ -156,15 +177,25 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        try { stopService(Intent(this, AudioKeepService::class.java)) } catch (e: Exception) { /* egal */ }
         if (leftAt > 0) { checkLock(true); leftAt = 0 }
         lastTouch = System.currentTimeMillis()
         lockHandler.removeCallbacks(lockCheck); lockHandler.postDelayed(lockCheck, 20000)
         autoSync()
+        updatePrivLock()
     }
 
     override fun onStop() {
         super.onStop()
+        privUnlocked = false
+        updatePrivLock()
+        lockCover?.tag = "neu"   // beim Zurueckkommen wieder von selbst fragen
         leftAt = System.currentTimeMillis()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && lockCover != null) updatePrivLock()
     }
 
     override fun onUserLeaveHint() {
@@ -175,6 +206,11 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         lockHandler.removeCallbacks(lockCheck)
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            if (prefs().getBoolean("bgaudio", true) && !isInPictureInPictureMode && am.isMusicActive)
+                startForegroundService(Intent(this, AudioKeepService::class.java))
+        } catch (e: Exception) { /* ohne Hintergrund-Audio weiter */ }
         saveTabs(false)
     }
 
@@ -209,6 +245,12 @@ class MainActivity : Activity() {
             setBackgroundColor(BAR); setPadding(dp(4), dp(6), dp(4), dp(6))
         }
         top.addView(roundBtn("\u2302", 22) { current?.web?.loadUrl(START) })
+        secureIcon = TextView(this).apply {
+            gravity = Gravity.CENTER; textSize = 15f; visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(44))
+            setOnClickListener { showSecurity() }
+        }
+        top.addView(secureIcon)
         address = EditText(this).apply {
             setSingleLine(); hint = "Mit Google suchen oder Adresse eingeben"
             setHintTextColor(SUB); setTextColor(TEXT); textSize = 15f
@@ -322,11 +364,11 @@ class MainActivity : Activity() {
         } catch (e: Throwable) { /* keine Vorschau */ }
     }
 
-    private fun tabTitle(t: Tab) = (if (t.private) "\uD83D\uDD76 " else "") + (if (t.url == START) "Startseite" else t.title.ifBlank { t.url })
+    private fun tabTitle(t: Tab) = if (hidden(t)) "\uD83D\uDD76 Privater Tab" else (if (t.private) "\uD83D\uDD76 " else "") + (if (t.url == START) "Startseite" else t.title.ifBlank { t.url })
 
     private fun thumbView(t: Tab): ImageView = ImageView(this).apply {
         setBackgroundColor(BG); scaleType = ImageView.ScaleType.MATRIX
-        val b = t.thumb
+        val b = if (hidden(t)) null else t.thumb
         if (b != null) {
             setImageBitmap(b)
             addOnLayoutChangeListener { v, l, _, r, _, _, _, _, _ ->
@@ -374,7 +416,7 @@ class MainActivity : Activity() {
                 row.addView(thumbView(t), LinearLayout.LayoutParams(dp(64), dp(80)))
                 val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(4), 0); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
                 col.addView(TextView(this).apply { text = tabTitle(t); setTextColor(TEXT); textSize = 15f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
-                col.addView(TextView(this).apply { text = if (t.url == START) "" else t.url; setTextColor(SUB); textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                col.addView(TextView(this).apply { text = if (t.url == START || hidden(t)) "" else t.url; setTextColor(SUB); textSize = 12f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
                 row.addView(col)
                 row.addView(roundBtn("\u2715", 16) { closeTab(t); showTabs() })
                 row.setOnClickListener { selectTab(t); closeOverlay() }
@@ -517,8 +559,12 @@ class MainActivity : Activity() {
     // ---------- Downloads als eigenes Fenster ----------
     private class DlRow(val id: Long, val name: String, val status: Int, val total: Long, val done: Long, val mime: String, val time: Long)
 
+    private val dlTick = android.os.Handler(android.os.Looper.getMainLooper())
+
     private fun showDownloads() {
         val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(10), dp(10), dp(24)) }
+        val own = Downloads.items.filter { it.profile == profile && !(it.private && privLockOn() && !privUnlocked) }
         val rows = ArrayList<DlRow>()
         try {
             dm.query(DownloadManager.Query()).use { c ->
@@ -532,9 +578,42 @@ class MainActivity : Activity() {
                     c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_LAST_MODIFIED_TIMESTAMP))))
             }
         } catch (e: Exception) { /* leer */ }
-        rows.sortByDescending { it.time }
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(10), dp(10), dp(24)) }
-        if (rows.isEmpty()) box.addView(TextView(this).apply { text = "Noch keine Downloads."; setTextColor(SUB); setPadding(dp(8), dp(16), dp(8), dp(8)) })
+
+        val updaters = ArrayList<() -> Unit>()
+        fun card() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(10), dp(6), dp(10)); background = flat(BAR, 12) }
+        fun title(t: String) = TextView(this).apply { text = t; setTextColor(TEXT); textSize = 15f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
+        fun sub(t: String) = TextView(this).apply { text = t; setTextColor(SUB); textSize = 12f }
+
+        val all = ArrayList<Pair<Long, View>>()
+        for (item in own) {
+            val row = card()
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val name = title(item.name)
+            val state = sub("")
+            val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000; progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+            }
+            col.addView(name); col.addView(bar, LinearLayout.LayoutParams(-1, dp(12))); col.addView(state)
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+            val btn = TextView(this).apply { setTextColor(ACCENT_LIGHT); textSize = 20f; gravity = Gravity.CENTER }
+            btn.setOnClickListener {
+                if (item.state == DL_RUNNING) Downloads.pause(item.id) else if (item.state == DL_CHECK) checkDialog(item) else Downloads.resume(this, item.id)
+                updaters.forEach { it() }
+            }
+            row.addView(btn, LinearLayout.LayoutParams(dp(52), dp(52)))
+            row.setOnClickListener { ownActions(item) }
+            updaters.add {
+                name.text = item.name
+                state.text = Downloads.status(item)
+                val running = item.state == DL_RUNNING
+                bar.visibility = if (running || item.state == DL_PAUSED) View.VISIBLE else View.GONE
+                bar.isIndeterminate = running && item.total <= 0
+                if (item.total > 0) bar.progress = (item.done * 1000 / item.total).toInt()
+                btn.visibility = if (item.state == DL_DONE) View.GONE else View.VISIBLE
+                btn.text = when (item.state) { DL_RUNNING -> "\u275A\u275A"; DL_CHECK -> "\u26A0"; DL_ERROR -> "\u21BB"; else -> "\u25B6" }
+            }
+            all.add(item.time to row)
+        }
         for (r in rows) {
             val state = when (r.status) {
                 DownloadManager.STATUS_SUCCESSFUL -> "Fertig \u00B7 " + android.text.format.Formatter.formatShortFileSize(this, r.total)
@@ -542,14 +621,68 @@ class MainActivity : Activity() {
                 DownloadManager.STATUS_PAUSED, DownloadManager.STATUS_PENDING -> "Wartet \u2026"
                 else -> "L\u00e4dt \u2026 " + (if (r.total > 0) (r.done * 100 / r.total).toString() + " %" else "")
             }
-            val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12)); background = flat(BAR, 12) }
-            row.addView(TextView(this).apply { text = r.name; setTextColor(TEXT); textSize = 15f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
-            row.addView(TextView(this).apply { text = state; setTextColor(SUB); textSize = 12f })
+            val row = card()
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(title(r.name)); col.addView(sub(state))
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
             row.setOnClickListener { downloadActions(dm, r) }
-            box.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            all.add(r.time to row)
         }
-        showOverlay("Downloads", ScrollView(this).apply { addView(box) },
+        if (all.isEmpty()) box.addView(TextView(this).apply { text = "Noch keine Downloads."; setTextColor(SUB); setPadding(dp(8), dp(16), dp(8), dp(8)) })
+        for ((_, v) in all.sortedByDescending { it.first }) box.addView(v, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        updaters.forEach { it() }
+        val scroll = ScrollView(this).apply { addView(box) }
+        showOverlay("Downloads", scroll,
             listOf("Ordner" to { try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) } catch (e: Exception) { /* egal */ } }))
+        // Fortschritt an Ort und Stelle auffrischen, bis das Fenster zu ist
+        dlTick.removeCallbacksAndMessages(null)
+        val shown = own.size
+        val tick = object : Runnable {
+            override fun run() {
+                if (!scroll.isAttachedToWindow) return
+                if (Downloads.items.count { it.profile == profile && !(it.private && privLockOn() && !privUnlocked) } != shown) { showDownloads(); return }
+                updaters.forEach { it() }
+                dlTick.postDelayed(this, 600)
+            }
+        }
+        dlTick.postDelayed(tick, 600)
+    }
+
+    private fun ownActions(item: DlItem) {
+        val list = ArrayList<Pair<String, () -> Unit>>()
+        when (item.state) {
+            DL_DONE -> {
+                val u = Uri.parse(item.uri)
+                list.add("\u00D6ffnen" to {
+                    try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(u, item.mime.ifBlank { "*/*" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+                    catch (e: Exception) { toast("Keine App zum \u00D6ffnen gefunden") }
+                })
+                list.add("Im Browser anzeigen" to {
+                    if (item.mime.startsWith("image/") || item.mime.startsWith("text/") || item.mime.startsWith("video/") || item.mime.startsWith("audio/")) { closeOverlay(); newTab(item.uri) }
+                    else toast("Dieser Dateityp l\u00e4sst sich hier nicht anzeigen \u2013 bitte \u00F6ffnen")
+                })
+                list.add("Datei l\u00f6schen" to { Downloads.remove(item.id, true); showDownloads() })
+                list.add("Nur aus der Liste nehmen" to { Downloads.remove(item.id, false); showDownloads() })
+            }
+            DL_RUNNING -> {
+                list.add("Pause" to { Downloads.pause(item.id) })
+                list.add("Abbrechen" to { Downloads.remove(item.id, false); showDownloads() })
+            }
+            DL_CHECK -> list.add("Pr\u00fcfen" to { checkDialog(item) })
+            else -> {
+                list.add("Fortsetzen" to { Downloads.resume(this, item.id) })
+                list.add("Entfernen" to { Downloads.remove(item.id, false); showDownloads() })
+            }
+        }
+        menu(item.name, list)
+    }
+
+    private fun checkDialog(item: DlItem) {
+        if (isFinishing || item.state != DL_CHECK) return
+        darkDialog().setTitle("Download-W\u00e4chter")
+            .setMessage("Diese Datei ist verd\u00e4chtig: ${item.name}\n\n${Downloads.suspicious(item) ?: ""}\n\nEmpfehlung: Datei l\u00f6schen.")
+            .setPositiveButton("Datei l\u00f6schen") { _, _ -> Downloads.remove(item.id, false); toast("Datei gel\u00f6scht") }
+            .setNegativeButton("Behalten") { _, _ -> Downloads.keep(item.id) }.show()
     }
 
     private fun downloadActions(dm: DownloadManager, r: DlRow) {
@@ -617,6 +750,7 @@ class MainActivity : Activity() {
             if (w === current?.web) findCount.text = if (findInput.text.isEmpty()) "" else if (num == 0) "0" else "${ord + 1}/$num"
         }
         // Langes Druecken auf Link oder Bild (nicht auf der Startseite, dort gilt das Kachel-Menue)
+        extraScripts(w)
         val ctxOk = ctxSetup(w, priv)
         if (!ctxOk) w.setOnLongClickListener {
             if ((w.url ?: "").startsWith("file:")) return@setOnLongClickListener false
@@ -631,7 +765,10 @@ class MainActivity : Activity() {
                 else -> false
             }
         }
-        w.setDownloadListener { url, ua, cd, mime, _ -> download(url, ua, cd, mime) }
+        w.setDownloadListener { url, ua, cd, mime, _ ->
+            download(url, ua, cd, mime, priv)
+            w.post { afterDownloadStart(w) }
+        }
         // Schnittstelle fuer Tresor-Vorschlag: nur ueber WebMessageListener, damit die Herkunft (Adresse der Seite) vom System kommt
         if (!priv && androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) {
             try {
@@ -664,6 +801,10 @@ class MainActivity : Activity() {
                 val u = req.url
                 val s = u.scheme ?: return false
                 if ((s == "http" || s == "https") && phishGuard(u.toString())) return true
+                if (req.isForMainFrame && req.method == "GET" && (s == "http" || s == "https") && prefs().getBoolean("striptrack", true)) {
+                    val clean = stripTracking(u)
+                    if (clean != null) { view.loadUrl(clean); return true }
+                }
                 if (s == "http" || s == "https" || s == "file" || s == "content" || s == "about" || s == "data" || s == "blob") return false
                 try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (e: Exception) { /* keine passende App */ }
                 return true
@@ -690,7 +831,8 @@ class MainActivity : Activity() {
             }
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
-                if (!tab.private && view.title != ERR_TITLE) addHistory(view.title ?: tab.title, url)
+                if (tab.lens && url.contains("vsrid=")) { tab.lens = false; view.clearHistory() }
+                if (!tab.private && !tab.lens && view.title != ERR_TITLE) addHistory(view.title ?: tab.title, url)
                 tab.holder?.isRefreshing = false
                 if (pwSuggest() && !tab.private) view.evaluateJavascript(PW_JS, null) // Rueckfall, falls das Start-Skript nicht unterstuetzt wird
                 if (tab === current) { updateAddress(tab); progress.visibility = View.INVISIBLE }
@@ -716,14 +858,14 @@ class MainActivity : Activity() {
                     android.webkit.PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> grant.add(r)
                 }
                 if (labels.isEmpty()) { if (grant.isEmpty()) request.deny() else request.grant(grant.toTypedArray()); return }
-                askSite(host, labels.joinToString(" und "), labels.joinToString("+").lowercase()) { allowed ->
+                askSite(host, labels.joinToString(" und "), labels.joinToString("+").lowercase(), tab.private) { allowed ->
                     if (!allowed) request.deny()
                     else withAndroidPerm(androidPerms) { ok -> if (ok) request.grant(grant.toTypedArray()) else request.deny() }
                 }
             }
             override fun onGeolocationPermissionsShowPrompt(origin: String, cb: android.webkit.GeolocationPermissions.Callback) {
                 val host = Uri.parse(origin).host ?: origin
-                askSite(host, "Standort", "standort") { allowed ->
+                askSite(host, "Standort", "standort", tab.private) { allowed ->
                     if (!allowed) cb.invoke(origin, false, false)
                     else withAndroidPerm(listOf(android.Manifest.permission.ACCESS_FINE_LOCATION)) { ok -> cb.invoke(origin, ok, false) }
                 }
@@ -762,6 +904,7 @@ class MainActivity : Activity() {
         address.hint = if (tab.private) "Privater Tab – mit Google suchen" else "Mit Google suchen oder Adresse eingeben"
         hideFind()
         updateAddress(tab); updateCount()
+        updatePrivLock()
     }
 
     private fun closeTab(tab: Tab) {
@@ -780,6 +923,7 @@ class MainActivity : Activity() {
     private fun updateCount() { tabCount.text = tabs.size.toString() }
 
     private fun updateAddress(tab: Tab) {
+        updateSecure(tab)
         if (address.hasFocus()) return
         address.setText(if (tab.url == START || tab.url == "about:blank") "" else tab.url)
     }
@@ -817,6 +961,14 @@ class MainActivity : Activity() {
     }
 
     // ---------- Downloads ----------
+    /** Sonst merkt sich der Tab die Datei-Adresse und laedt sie bei jedem App-Start erneut. */
+    private fun afterDownloadStart(w: WebView) {
+        val tab = tabs.firstOrNull { it.web === w } ?: return
+        val page = if (w.copyBackForwardList().size == 0) null else w.url
+        if (page == null || page == "about:blank") closeTab(tab) // Tab gab es nur fuer die Datei
+        else { tab.url = page; if (tab === current) { updateAddress(tab); progress.visibility = View.INVISIBLE } }
+    }
+
     // Download-Waechter: Name vor dem Laden pruefen, Dateianfang (echter Typ) nach dem Laden
     private val EXT_SAFE = "jpg jpeg png gif webp bmp ico svg pdf txt rtf csv doc docx xls xlsx ppt pptx odt ods mp3 mp4 wav avi mkv mov flac ogg webm m4a zip rar 7z".split(" ").toSet()
     private val EXT_RUN = "exe msi bat cmd com scr pif ps1 psm1 vbs vbe js jse wsf wsh hta jar lnk reg cpl dll apk sh".split(" ").toSet()
@@ -870,19 +1022,26 @@ class MainActivity : Activity() {
         } catch (e: Exception) { /* egal */ }
     }
 
-    private fun download(url: String, ua: String?, cd: String?, mime: String?) {
+    private fun download(url: String, ua: String?, cd: String?, mime: String?, priv: Boolean = current?.private == true) {
         val name = URLUtil.guessFileName(url, cd, mime)
         val w = nameWarning(name)
-        if (w == null) { startDownload(url, ua, mime, name); return }
+        if (w == null) { startDownload(url, ua, mime, name, priv); return }
         darkDialog().setTitle(if (w.first) "⚠ Download-Wächter" else "Download-Wächter")
             .setMessage("$name\n\n${w.second}")
-            .setPositiveButton("Trotzdem laden") { _, _ -> startDownload(url, ua, mime, name) }
+            .setPositiveButton("Trotzdem laden") { _, _ -> startDownload(url, ua, mime, name, priv) }
             .setNegativeButton("Abbrechen", null).show()
     }
 
-    private fun startDownload(url: String, ua: String?, mime: String?, name: String) {
+    private fun startDownload(url: String, ua: String?, mime: String?, name: String, priv: Boolean) {
         try {
-            val cm = if (current?.private == true && privSupported()) androidx.webkit.ProfileStore.getInstance().getOrCreateProfile(PRIV_PROFILE).cookieManager else CookieManager.getInstance()
+            val cm = if (priv && privSupported()) androidx.webkit.ProfileStore.getInstance().getOrCreateProfile(PRIV_PROFILE).cookieManager else CookieManager.getInstance()
+            if (Downloads.supported && (url.startsWith("http://") || url.startsWith("https://"))) {
+                // Fortschritt und Pause brauchen die Benachrichtigung
+                if (Build.VERSION.SDK_INT >= 33) withAndroidPerm(listOf(android.Manifest.permission.POST_NOTIFICATIONS)) { }
+                Downloads.start(this, url, ua, mime, name, profile, priv, if (priv) cm.getCookie(url) else null)
+                Toast.makeText(this, "Download: $name", Toast.LENGTH_SHORT).show()
+                return
+            }
             val r = DownloadManager.Request(Uri.parse(url))
                 .setMimeType(mime)
                 .addRequestHeader("User-Agent", ua ?: "")
@@ -1047,22 +1206,29 @@ class MainActivity : Activity() {
 
     private fun permData(): org.json.JSONObject = try { org.json.JSONObject(prefs().getString("perms", "{}")) } catch (e: Exception) { org.json.JSONObject() }
 
-    private fun askSite(host: String, what: String, key: String, result: (Boolean) -> Unit) {
-        val data = permData()
-        val known = data.optJSONObject(host)
-        if (known != null && known.has(key)) { result(known.getBoolean(key)); return }
+    private fun askSite(host: String, what: String, key: String, private: Boolean, result: (Boolean) -> Unit) {
+        val keys = key.split("+") // je Art einzeln merken, damit die Freigaben-Liste stimmt
+        val known = permData().optJSONObject(host)
+        if (known != null) {
+            if (keys.any { known.has(it) && !known.getBoolean(it) }) { result(false); return }
+            if (keys.all { known.has(it) }) { result(true); return }
+        }
         var answered = false
         val answer = { v: Boolean ->
             if (!answered) {
                 answered = true
-                val o = data.optJSONObject(host) ?: org.json.JSONObject()
-                data.put(host, o.put(key, v))
-                prefs().edit().putString("perms", data.toString()).apply()
+                if (!private) { // private Tabs hinterlassen keine gemerkte Entscheidung
+                    val data = permData()
+                    val o = data.optJSONObject(host) ?: org.json.JSONObject()
+                    for (k in keys) o.put(k, v)
+                    data.put(host, o)
+                    prefs().edit().putString("perms", data.toString()).apply()
+                }
                 result(v)
             }
         }
         darkDialog().setTitle("Berechtigung")
-            .setMessage("$host möchte auf $what zugreifen.\nDie Entscheidung wird für diese Seite gemerkt (Menü → Seiten-Berechtigungen).")
+            .setMessage("$host möchte auf $what zugreifen." + if (private) "" else "\nDie Entscheidung wird für diese Seite gemerkt (Menü → Freigaben dieser Seite).")
             .setPositiveButton("Erlauben") { _, _ -> answer(true) }
             .setNegativeButton("Blockieren") { _, _ -> answer(false) }
             .setOnCancelListener { if (!answered) { answered = true; result(false) } }
@@ -1080,6 +1246,21 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         pendingPerm.remove(requestCode)?.invoke(grantResults.isNotEmpty() && grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED })
+    }
+
+    private fun sitePerms(host: String) {
+        val entry = permData().optJSONObject(host)
+        fun state(key: String) = when { entry == null || !entry.has(key) -> "Fragen"; entry.getBoolean(key) -> "Erlaubt"; else -> "Blockiert" }
+        menu("Freigaben: $host", listOf("Kamera" to "kamera", "Mikrofon" to "mikrofon", "Standort" to "standort").map { (label, key) ->
+            "$label: ${state(key)}" to {
+                val data = permData()
+                val o = data.optJSONObject(host) ?: org.json.JSONObject()
+                when (state(key)) { "Fragen" -> o.put(key, true); "Erlaubt" -> o.put(key, false); else -> o.remove(key) }
+                if (o.length() == 0) data.remove(host) else data.put(host, o)
+                prefs().edit().putString("perms", data.toString()).apply()
+                sitePerms(host)
+            }
+        })
     }
 
     private fun showSitePerms() {
@@ -1531,6 +1712,9 @@ class MainActivity : Activity() {
 
     private val REQ_IMPORT = 77
     private val REQ_FILE = 78
+    private val REQ_VOICE = 79
+    private val REQ_LENS_PHOTO = 80
+    private val REQ_LENS_PICK = 81
     private var fileCallback: android.webkit.ValueCallback<Array<Uri>>? = null
     private fun importVault() {
         val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
@@ -1540,6 +1724,24 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        com.google.zxing.integration.android.IntentIntegrator.parseActivityResult(requestCode, resultCode, data)?.let { r ->
+            r.contents?.let { onQr(it) }
+            return
+        }
+        if (requestCode == REQ_VOICE) {
+            val q = if (resultCode == RESULT_OK) data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() else null
+            if (!q.isNullOrBlank()) newTab("https://www.google.com/search?q=" + Uri.encode(q))
+            return
+        }
+        if (requestCode == REQ_LENS_PHOTO) {
+            if (resultCode == RESULT_OK) lensFile?.let { f -> analyzeImage { f.inputStream() } }
+            return
+        }
+        if (requestCode == REQ_LENS_PICK) {
+            val u = data?.data
+            if (resultCode == RESULT_OK && u != null) analyzeImage { contentResolver.openInputStream(u) }
+            return
+        }
         if (requestCode == REQ_FILE) {
             fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             fileCallback = null
@@ -1583,6 +1785,10 @@ class MainActivity : Activity() {
             current?.web?.url?.let { u -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, u), "Teilen")) }
         })
         card.addView(icons, LinearLayout.LayoutParams(-1, -2))
+        val icons2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        icons2.addView(symbol("\uD83D\uDD0D", "Auf Seite") { showFind() })
+        icons2.addView(symbol("\uD83C\uDF10", "\u00DCbersetzen") { translatePage() })
+        card.addView(icons2, LinearLayout.LayoutParams(-1, -2))
         fun line() = card.addView(View(this).apply { setBackgroundColor(0x22FFFFFF) }, LinearLayout.LayoutParams(-1, dp(1)).apply { setMargins(dp(8), dp(4), dp(8), dp(4)) })
         fun item(label: String, color: Int = TEXT, fn: () -> Unit) = card.addView(TextView(this).apply {
             text = label; setTextColor(color); textSize = 15f; setPadding(dp(14), dp(10), dp(14), dp(10)); setOnClickListener { run(fn) }
@@ -1590,15 +1796,18 @@ class MainActivity : Activity() {
         line()
         item("Neuer Tab") { newTab(START) }
         item("Neuer privater Tab") { newTab(START, true, true) }
-        item("Auf Seite suchen") { showFind() }
-        item("Seite übersetzen") { translatePage() }
         item("Bild-in-Bild (Video klein weiterschauen)") { startPip() }
         item("Video / Audio dieser Seite laden") { pageMedia() }
         val curHost = try { Uri.parse(current?.web?.url ?: "").host } catch (e: Exception) { null }
+        if (curHost != null && current?.web?.url?.startsWith("http") == true) item("Freigaben dieser Seite") { sitePerms(curHost) }
         if (curHost != null) item("Dunkelmodus hier: " + (if (curHost in noDark()) "aus" else "an")) { toggleDark(curHost) }
         item("Lesezeichen") { showList("Lesezeichen", "bookmarks", "Alle l\u00f6schen") }
         item("Verlauf") { showHistory() }
         item("Downloads") { showDownloads() }
+        line()
+        item("Als PDF speichern / drucken") { printPage() }
+        item("QR-Code dieser Seite zeigen") { showQr() }
+        item("QR-Code scannen") { scanQr() }
         line()
         item("\uD83D\uDD11  Passw\u00f6rter") { showVault() }
         item("Anmeldedaten einf\u00fcgen") { autofill() }
@@ -1750,6 +1959,7 @@ class MainActivity : Activity() {
     private fun privSupported() = androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.MULTI_PROFILE)
 
     private fun dropPrivateProfile() {
+        Downloads.forgetPrivate()
         if (!privSupported()) return
         fun tryDelete(): Boolean = try { androidx.webkit.ProfileStore.getInstance().deleteProfile(PRIV_PROFILE); true } catch (e: Exception) { false }
         if (tryDelete()) return
@@ -1762,6 +1972,300 @@ class MainActivity : Activity() {
     private fun sweepPrivate() {
         if (!privSupported()) return
         try { androidx.webkit.ProfileStore.getInstance().deleteProfile(PRIV_PROFILE) } catch (e: Exception) { /* gab keins */ }
+    }
+
+    // ---------- Schloss-Symbol und Verbindungsdetails ----------
+    private fun updateSecure(tab: Tab) {
+        val u = tab.url
+        when {
+            u.startsWith("https://") -> { secureIcon.text = "\uD83D\uDD12"; secureIcon.visibility = View.VISIBLE }
+            u.startsWith("http://") -> { secureIcon.text = "\u26A0"; secureIcon.setTextColor(0xFFFFB74D.toInt()); secureIcon.visibility = View.VISIBLE }
+            else -> secureIcon.visibility = View.GONE
+        }
+    }
+
+    private fun showSecurity() {
+        val t = current ?: return
+        val u = t.web.url ?: t.url
+        val host = Uri.parse(u).host ?: u
+        if (u.startsWith("http://")) {
+            darkDialog().setTitle("Nicht sicher").setMessage("$host\n\nDie Verbindung ist nicht verschlüsselt. Gib hier keine Passwörter oder persönlichen Daten ein.").setPositiveButton("OK", null).setNeutralButton("Freigaben") { _, _ -> sitePerms(host) }.show()
+            return
+        }
+        val c = t.web.certificate
+        val msg = StringBuilder("$host\n\nDie Verbindung ist verschlüsselt.")
+        if (c != null) {
+            msg.append("\n\nAusgestellt für: ").append(c.issuedTo?.cName ?: "?")
+            msg.append("\nAusgestellt von: ").append(c.issuedBy?.cName ?: "?")
+            val until = if (Build.VERSION.SDK_INT >= 29) c.validNotAfterDate?.let { java.text.DateFormat.getDateInstance().format(it) } else c.validNotAfter
+            if (until != null) msg.append("\nGültig bis: ").append(until)
+        }
+        darkDialog().setTitle("Sichere Verbindung").setMessage(msg.toString()).setPositiveButton("OK", null).setNeutralButton("Freigaben") { _, _ -> sitePerms(host) }.show()
+    }
+
+    // ---------- Tracking-Parameter entfernen ----------
+    private fun stripTracking(u: Uri): String? {
+        val names = u.queryParameterNames
+        if (names.isEmpty()) return null
+        val yt = (u.host ?: "").let { it == "youtu.be" || it == "youtube.com" || it.endsWith(".youtube.com") }
+        val drop = names.filter { val l = it.lowercase(); l.startsWith("utm_") || l in TRACK_PARAMS || (yt && l == "si") }
+        if (drop.isEmpty()) return null
+        val b = u.buildUpon().clearQuery()
+        for (k in names) if (k !in drop) for (v in u.getQueryParameters(k)) b.appendQueryParameter(k, v)
+        return b.build().toString()
+    }
+
+    // ---------- Cookie-Banner ablehnen + Passkeys ----------
+    private val CB_JS = """
+(function(){
+ if (window.__raphCb || location.protocol === 'file:') return; window.__raphCb = 1;
+ var SEL = '#onetrust-banner-sdk,#onetrust-consent-sdk,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,.cc-window,#cookie-banner,#cookieBanner,.cookie-banner,.cookiebanner,.cookie-notice,#cookie-law-info-bar,.fc-consent-root,div[id^="sp_message_container"],.qc-cmp2-container,#usercentrics-root,#cmpbox,.cmpbox,#didomi-host,#gdpr-cookie-message,.truste_overlay,#cookiescript_injected,.osano-cm-window,#cmp-app-container';
+ function ready(f){ if (document.documentElement) f(); else setTimeout(function(){ ready(f); }, 5); }
+ function css(t){ var s = document.createElement('style'); s.textContent = t; (document.head || document.documentElement).appendChild(s); }
+ ready(function(){
+  css(SEL + '{display:none!important}');
+  css('html.sp-message-open,body.sp-message-open,html.sp-message-open body,html.fc-dialog-open,body.fc-dialog-open,body.modal-open-cmp{overflow:auto!important;position:static!important;height:auto!important}');
+  setInterval(function(){
+   try {
+    if (!document.querySelector(SEL)) return;
+    [document.documentElement, document.body].forEach(function(el){
+     if (!el) return; var cs = getComputedStyle(el);
+     if (cs.overflowY === 'hidden' || cs.overflowY === 'clip') el.style.setProperty('overflow', 'auto', 'important');
+     if (cs.position === 'fixed' && el === document.body) el.style.setProperty('position', 'static', 'important');
+    });
+   } catch(e) {}
+  }, 1000);
+  var REJECT = /^(alle ablehnen|ablehnen|nur notwendige( cookies)?( akzeptieren| zulassen)?|nur erforderliche( cookies)?|nur essenzielle( cookies)?|notwendige cookies akzeptieren|reject all|reject|decline( all)?|only necessary|necessary only|deny( all)?|refuse all)${'$'}/i;
+  var BOX = '[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[id*="onetrust" i],[id*="cmp" i],[class*="cmp" i],[role=dialog],[aria-modal=true]';
+  var tries = 0;
+  var tm = setInterval(function(){
+   if (++tries > 20) { clearInterval(tm); return; }
+   var bs = document.querySelectorAll('button,a[role=button],[role=button],a.btn');
+   for (var i = 0; i < bs.length; i++) {
+    var b = bs[i];
+    if (REJECT.test((b.textContent || '').trim()) && b.closest(BOX)) { try { b.click(); } catch(e) {} clearInterval(tm); return; }
+   }
+  }, 700);
+ });
+})();
+"""
+
+    private fun extraScripts(w: WebView) {
+        Sponsor.attach(w) { prefs().getBoolean("sponsor", true) }
+        try {
+            if (prefs().getBoolean("cookiebanner", true) &&
+                androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
+                androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, CB_JS, setOf("*"))
+        } catch (e: Exception) { /* ohne Banner-Filter */ }
+        try {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_AUTHENTICATION))
+                androidx.webkit.WebSettingsCompat.setWebAuthenticationSupport(w.settings, androidx.webkit.WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_FOR_BROWSER)
+        } catch (e: Throwable) { /* keine Passkeys */ }
+    }
+
+    // ---------- Sprachsuche ----------
+    private fun startVoice() {
+        try {
+            startActivityForResult(Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "de-DE")
+                .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Jetzt sprechen"), REQ_VOICE)
+        } catch (e: Exception) { toast("Auf diesem Handy ist keine Spracheingabe installiert") }
+    }
+
+    // ---------- Kamerasuche: Objekt fotografieren, Vorschlaege anzeigen (Erkennung laeuft auf dem Handy) ----------
+    private fun takeLensPhoto() {
+        withAndroidPerm(listOf(android.Manifest.permission.CAMERA)) { ok ->
+            if (!ok) { toast("Ohne Kamera-Berechtigung geht das nicht"); return@withAndroidPerm }
+            try {
+                val dir = File(cacheDir, "images").apply { mkdirs() }
+                val f = File(dir, "lens.jpg"); lensFile = f
+                val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", f)
+                startActivityForResult(Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                    .putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri)
+                    .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION), REQ_LENS_PHOTO)
+            } catch (e: Exception) { toast("Kamera konnte nicht gestartet werden") }
+        }
+    }
+
+    /**
+     * Foto verkleinern und per Google-Bildersuche (Lens) abgleichen. Hochgeladen wird in der WebView selbst,
+     * damit Upload und Ergebnisseite dieselbe Google-Sitzung nutzen (sonst bleibt die Ergebnisseite ohne Bild haengen).
+     */
+    private fun analyzeImage(open: () -> java.io.InputStream?) {
+        val wait = darkDialog().setMessage("Bild wird vorbereitet \u2026").setCancelable(false).show()
+        Thread {
+            var page: String? = null
+            try {
+                val bytes = open()?.use { it.readBytes() } ?: throw Exception("leer")
+                val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+                var sample = 1
+                while (o.outWidth / sample > 2000 || o.outHeight / sample > 2000) sample *= 2
+                val raw = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+                    ?: throw Exception("Bild")
+                val rot = when (android.media.ExifInterface(java.io.ByteArrayInputStream(bytes)).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                    6 -> 90f; 3 -> 180f; 8 -> 270f; else -> 0f
+                }
+                var bmp = if (rot != 0f) Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, Matrix().apply { postRotate(rot) }, true) else raw
+                val longest = maxOf(bmp.width, bmp.height)
+                if (longest > 1200) { val f = 1200f / longest; bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * f).toInt(), (bmp.height * f).toInt(), true) }
+                val jpg = java.io.ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }.toByteArray()
+                page = lensPage(android.util.Base64.encodeToString(jpg, android.util.Base64.NO_WRAP), bmp.width, bmp.height)
+            } catch (e: Exception) { /* Meldung unten */ } catch (e: OutOfMemoryError) { /* Meldung unten */ }
+            runOnUiThread {
+                wait.dismiss()
+                val html = page
+                if (html == null) toast("Das Bild konnte nicht gelesen werden.")
+                else {
+                    val tab = newTab("about:blank", priv = current?.private == true)
+                    tab.lens = true
+                    tab.web.loadDataWithBaseURL("https://www.google.com/", html, "text/html", "utf-8", null)
+                }
+            }
+        }.start()
+    }
+
+    private fun lensPage(b64: String, w: Int, h: Int) = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kamerasuche</title></head><body style="background:#14121f;color:#f2f2f8;font:18px sans-serif;text-align:center;padding-top:30vh">
+<div>Bild wird mit Google abgeglichen …</div>
+<form id="f" method="post" enctype="multipart/form-data" style="display:none">
+<input type="file" id="i" name="encoded_image"><input name="processed_image_dimensions" value="$w,$h"></form>
+<script>
+var s=atob("$b64"),a=new Uint8Array(s.length);for(var k=0;k<s.length;k++)a[k]=s.charCodeAt(k);
+var d=new DataTransfer();d.items.add(new File([a],"foto.jpg",{type:"image/jpeg"}));
+document.getElementById("i").files=d.files;
+var f=document.getElementById("f");f.action="https://lens.google.com/v3/upload?hl=de&re=df&st="+Date.now();
+var k="lens${System.currentTimeMillis()}";
+if(sessionStorage.getItem(k)){document.querySelector("div").textContent="Diese Suche ist abgeschlossen. Für eine neue Suche die Kamera erneut öffnen.";}
+else{sessionStorage.setItem(k,"1");f.submit();}
+</script></body></html>"""
+
+    // ---------- Seite als PDF speichern / drucken ----------
+    private fun printPage() {
+        val w = current?.web ?: return
+        if ((w.url ?: START).startsWith("file:")) { toast("Öffne zuerst eine Webseite"); return }
+        val name = (w.title ?: "").replace(Regex("[^\\p{L}\\p{N} ._-]"), "").trim().take(60).ifBlank { "Seite" }
+        try {
+            (getSystemService(Context.PRINT_SERVICE) as android.print.PrintManager)
+                .print(name, w.createPrintDocumentAdapter(name), android.print.PrintAttributes.Builder().build())
+        } catch (e: Exception) { toast("Drucken ist nicht möglich") }
+    }
+
+    // ---------- QR-Code ----------
+    private fun showQr() {
+        val u = current?.web?.url ?: ""
+        if (!u.startsWith("http")) { toast("Öffne zuerst eine Webseite"); return }
+        val matrix = try {
+            com.google.zxing.qrcode.QRCodeWriter().encode(u, com.google.zxing.BarcodeFormat.QR_CODE, 640, 640,
+                mapOf(com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8", com.google.zxing.EncodeHintType.MARGIN to 2))
+        } catch (e: Exception) { toast("Die Adresse ist zu lang für einen QR-Code"); return }
+        val pixels = IntArray(matrix.width * matrix.height) { i -> if (matrix.get(i % matrix.width, i / matrix.width)) Color.BLACK else Color.WHITE }
+        val bmp = Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(20), dp(12), dp(20), 0) }
+        box.addView(ImageView(this).apply { setImageBitmap(bmp); adjustViewBounds = true }, LinearLayout.LayoutParams(dp(260), dp(260)))
+        box.addView(TextView(this).apply { text = u; setTextColor(SUB); textSize = 12f; maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, 0) })
+        darkDialog().setTitle("QR-Code dieser Seite").setView(box).setPositiveButton("Fertig", null).show()
+    }
+
+    private fun scanQr() {
+        com.google.zxing.integration.android.IntentIntegrator(this)
+            .setDesiredBarcodeFormats(com.google.zxing.integration.android.IntentIntegrator.QR_CODE)
+            .setPrompt("QR-Code in den Rahmen halten").setBeepEnabled(false).setOrientationLocked(false)
+            .initiateScan()
+    }
+
+    // Ein gescannter Code wird nie von selbst geoeffnet: erst den Inhalt zeigen
+    private fun onQr(content: String) {
+        val text = content.trim()
+        val link = when {
+            Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(text) -> text
+            Regex("^([\\w-]+\\.)+[a-zA-Z]{2,}(:\\d+)?(/\\S*)?$").matches(text) -> "https://$text"
+            else -> null
+        }
+        darkDialog().setTitle(if (link != null) "Link im QR-Code" else "Text im QR-Code").setMessage(text.take(1000))
+            .setPositiveButton(if (link != null) "Verbinden" else "Suchen") { _, _ ->
+                openInAddressBar(link ?: ("https://www.google.com/search?q=" + Uri.encode(text)))
+            }
+            .setNeutralButton("Kopieren") { _, _ ->
+                (getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("QR-Code", text))
+            }
+            .setNegativeButton("Abbrechen", null).show()
+    }
+
+    /** Adresse oben eintragen und im aktuellen Tab laden, wie selbst getippt. */
+    private fun openInAddressBar(url: String) {
+        closeOverlay()
+        val tab = current ?: run { newTab(url); return }
+        address.clearFocus(); hideKeyboard()
+        if (phishGuard(url)) return
+        tab.url = url
+        updateAddress(tab)
+        tab.web.loadUrl(url)
+    }
+
+    // ---------- Private Tabs sperren ----------
+    private var privUnlocked = false
+    private var lockCover: View? = null
+    private var authBusy = false
+
+    private fun privLockOn() = prefs().getBoolean("privlock", false)
+    private fun hidden(t: Tab) = t.private && privLockOn() && !privUnlocked
+
+    /** Deckt private Inhalte ab, solange nicht entsperrt ist, und fragt einmal nach Fingerabdruck oder Geraetesperre. */
+    private fun updatePrivLock() {
+        val need = current?.private == true && privLockOn() && !privUnlocked
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        if (!need) { lockCover?.let { root.removeView(it) }; lockCover = null; return }
+        if (lockCover == null) {
+            hideKeyboard()
+            val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setBackgroundColor(PRIV_BG); isClickable = true; isFocusable = true; setPadding(dp(32), 0, dp(32), 0) }
+            box.addView(TextView(this).apply { text = "\uD83D\uDD76\nPrivate Tabs sind gesperrt"; setTextColor(TEXT); textSize = 18f; gravity = Gravity.CENTER })
+            fun button(label: String, color: Int, fn: () -> Unit) = box.addView(TextView(this).apply {
+                text = label; setTextColor(TEXT); textSize = 16f; gravity = Gravity.CENTER; background = flat(color, 24); setOnClickListener { fn() }
+            }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(18) })
+            button("Entsperren", ACCENT) { askUnlock() }
+            button("Zu den normalen Tabs", 0x22FFFFFF) { leaveLocked() }
+            root.addView(box, ViewGroup.LayoutParams(-1, -1))
+            lockCover = box
+            box.tag = "neu"
+        }
+        // nur einmal von selbst fragen, sonst kommt der Dialog nach "Abbrechen" sofort wieder
+        if (lockCover?.tag == "neu" && hasWindowFocus()) { lockCover?.tag = ""; askUnlock() }
+    }
+
+    private fun leaveLocked() {
+        val normal = tabs.lastOrNull { !it.private }
+        if (normal != null) selectTab(normal) else newTab(START)
+        closeOverlay()
+    }
+
+    private fun askUnlock() = deviceAuth("Private Tabs entsperren") { privUnlocked = true; updatePrivLock() }
+
+    private fun deviceAuth(title: String, onOk: () -> Unit) {
+        if (Build.VERSION.SDK_INT < 29) { toast("Dafür ist Android 10 oder neuer nötig"); return }
+        if (authBusy) return
+        authBusy = true
+        val b = android.hardware.biometrics.BiometricPrompt.Builder(this).setTitle(title)
+        if (Build.VERSION.SDK_INT >= 30) b.setAllowedAuthenticators(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK or android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+        else @Suppress("DEPRECATION") b.setDeviceCredentialAllowed(true)
+        b.build().authenticate(android.os.CancellationSignal(), mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(r: android.hardware.biometrics.BiometricPrompt.AuthenticationResult) { authBusy = false; onOk() }
+            override fun onAuthenticationError(code: Int, msg: CharSequence?) { authBusy = false }
+        })
+    }
+
+    private fun togglePrivLock() {
+        if (!privLockOn() && !(getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager).isDeviceSecure) {
+            toast("Richte zuerst eine Displaysperre auf dem Handy ein"); return
+        }
+        // Ein- und Ausschalten jeweils bestaetigen, sonst koennte jeder die Sperre einfach abstellen
+        deviceAuth(if (privLockOn()) "Sperre ausschalten" else "Sperre einschalten") {
+            val on = !privLockOn()
+            prefs().edit().putBoolean("privlock", on).apply()
+            privUnlocked = true
+            toast(if (on) "Private Tabs werden gesperrt, sobald du die App verlässt" else "Sperre ausgeschaltet")
+        }
     }
 
     // ---------- Tresor automatisch sperren ----------
@@ -2061,6 +2565,21 @@ class MainActivity : Activity() {
         "Seiten ohne Speichern-Angebot zurücksetzen (" + neverList().size + ")" to { prefs().edit().remove("neversave").apply(); toast("Zurückgesetzt") },
         "Seiten-Berechtigungen" to { showSitePerms() },
         "Profil: $profile" to { showProfiles() },
+        "Cookie-Banner automatisch ablehnen: " + (if (prefs().getBoolean("cookiebanner", true)) "an" else "aus") + " (gilt für neu geöffnete Tabs)" to {
+            prefs().edit().putBoolean("cookiebanner", !prefs().getBoolean("cookiebanner", true)).apply()
+        },
+        "Tracking-Parameter aus Links entfernen: " + (if (prefs().getBoolean("striptrack", true)) "an" else "aus") to {
+            prefs().edit().putBoolean("striptrack", !prefs().getBoolean("striptrack", true)).apply()
+        },
+        "Audio im Hintergrund weiterspielen: " + (if (prefs().getBoolean("bgaudio", true)) "an" else "aus") to {
+            val on = !prefs().getBoolean("bgaudio", true)
+            prefs().edit().putBoolean("bgaudio", on).apply()
+            if (on && Build.VERSION.SDK_INT >= 33) withAndroidPerm(listOf(android.Manifest.permission.POST_NOTIFICATIONS)) { }
+        },
+        "Private Tabs mit Fingerabdruck sperren: " + (if (privLockOn()) "an" else "aus") to { togglePrivLock() },
+        "Gesponserte YouTube-Abschnitte überspringen: " + (if (prefs().getBoolean("sponsor", true)) "an" else "aus") + " (Daten: sponsor.ajay.app)" to {
+            prefs().edit().putBoolean("sponsor", !prefs().getBoolean("sponsor", true)).apply()
+        },
         "Tresor automatisch sperren: " + lockLabel() to { chooseLock() },
         "Tresor-Fingerabdruck: " + (if (bioKey() != null) "an" else "aus") to { bioToggle() },
         "Tresor vom PC importieren" to { importVault() },
@@ -2070,6 +2589,7 @@ class MainActivity : Activity() {
     // ---------- Zurueck-Taste ----------
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (lockCover != null) { leaveLocked(); return }
         if (overlayView == null && findBar.visibility == View.VISIBLE) { hideFind(); return }
         if (customView != null) { (customCallback)?.onCustomViewHidden(); (window.decorView as ViewGroup).removeView(customView); customView = null; return }
         if (overlayView != null) { closeOverlay(); return }

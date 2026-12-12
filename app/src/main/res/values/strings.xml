@@ -1,0 +1,4 @@
+<resources>
+    <string name="widget_hint">Suchen</string>
+    <string name="widget_desc">Suche, Sprachsuche und Kamerasuche von Raphtor</string>
+</resources>
