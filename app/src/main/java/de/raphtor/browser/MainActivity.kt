@@ -133,10 +133,18 @@ class MainActivity : Activity() {
         Vault.init(if (profile == "Standard") filesDir else File(filesDir, "profile_" + profile.replace(' ', '_')).apply { mkdirs() })
         val saved = prefs().getString("tabs", null)
         val urls = saved?.split("\n")?.filter { it.isNotBlank() } ?: emptyList()
-        if (urls.isEmpty()) newTab(START) else {
-            // Nur den sichtbaren Tab sofort laden, die anderen erst beim Antippen (schneller Start, weniger Speicher)
-            urls.forEach { newTab(it, select = false, lazy = true) }
-            selectTab(tabs.last())
+        // "Beim Start" wie am PC (0 = nur Startseite, 2 = Tabs zurueck, aber auf der Startseite beginnen, 1 = dort weitermachen).
+        // Gilt nur bei einem echten Neustart, nicht wenn Android die App bloss neu aufbaut.
+        val mode = if (savedInstanceState == null) startMode() else 1
+        // Alte Startseiten-Tabs bei 2 weglassen, sonst kaeme bei jedem Start einer dazu
+        val restore = when (mode) { 0 -> emptyList(); 2 -> urls.filter { it != START }; else -> urls }
+        // Nur den sichtbaren Tab sofort laden, die anderen erst beim Antippen (schneller Start, weniger Speicher)
+        restore.forEach { newTab(it, select = false, lazy = true) }
+        // Oeffnet ein Link oder geteilter Text die App, braucht es keine zusaetzliche Startseite (ausser es gaebe sonst keinen Tab)
+        val external = intent?.action in listOf(Intent.ACTION_VIEW, Intent.ACTION_SEND, Intent.ACTION_PROCESS_TEXT)
+        when {
+            restore.isEmpty() || (mode == 2 && !external) -> newTab(START)
+            else -> selectTab(tabs.getOrNull(prefs().getInt("tabsel", -1)) ?: tabs.last())
         }
         handleIntent(intent)
         val lastCheck = globalPrefs().getLong("lastUpdateCheck", 0L)
@@ -247,7 +255,9 @@ class MainActivity : Activity() {
     }
 
     private fun saveTabs(commit: Boolean) {
-        val e = prefs().edit().putString("tabs", tabs.filter { !it.private }.joinToString("\n") { it.pending ?: it.web.url ?: it.url })
+        val open = tabs.filter { !it.private }
+        val e = prefs().edit().putString("tabs", open.joinToString("\n") { it.pending ?: it.web.url ?: it.url })
+            .putInt("tabsel", open.indexOf(current)) // -1 bei privatem Tab: dann beim Start der hinterste
         if (commit) e.commit() else e.apply()
         CookieManager.getInstance().flush()
     }
@@ -1020,13 +1030,21 @@ class MainActivity : Activity() {
         menu(r.name, items)
     }
 
+    /** Als Aktion eines Menueeintrags: macht ihn zur Zwischenueberschrift. */
+    private val HEADER: () -> Unit = {}
+
     private fun menu(title: String?, items: List<Pair<String, () -> Unit>>) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(2), dp(6), dp(6)) }
         lateinit var dlg: AlertDialog
         for ((label, fn) in items) box.addView(TextView(this).apply {
-            text = label; setTextColor(TEXT); textSize = 15f; setPadding(dp(14), dp(11), dp(14), dp(11))
-            setOnClickListener { dlg.dismiss(); fn() }
-            Motion.touch(this)
+            text = label
+            if (fn === HEADER) {
+                setTextColor(ACCENT_LIGHT); textSize = 13f; setTypeface(typeface, Typeface.BOLD); setPadding(dp(14), dp(16), dp(14), dp(2))
+            } else {
+                setTextColor(TEXT); textSize = 15f; setPadding(dp(14), dp(11), dp(14), dp(11))
+                setOnClickListener { dlg.dismiss(); fn() }
+                Motion.touch(this)
+            }
         })
         val b = darkDialog()
         if (title != null) b.setTitle(title)
@@ -3111,43 +3129,70 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         if (sugScroll.visibility != View.VISIBLE) { sugScroll.visibility = View.VISIBLE; Motion.appear(sugScroll, -dp(10).toFloat(), 160) }
     }
 
+    private fun startMode() = prefs().getInt("startmode", 1)
+
+    private val START_MODES = listOf(0 to "Immer mit der Startseite beginnen (offene Tabs werden geschlossen)", 2 to "Letzte Tabs wiederherstellen, aber auf der Startseite beginnen", 1 to "Die letzten Tabs wiederherstellen")
+
+    private fun chooseStartMode() {
+        var sel = START_MODES.indexOfFirst { it.first == startMode() }.coerceAtLeast(0)
+        darkDialog().setTitle("Beim Start von Raphtor")
+            .setSingleChoiceItems(START_MODES.map { it.second }.toTypedArray(), sel) { _, i -> sel = i }
+            .setPositiveButton("OK") { _, _ -> prefs().edit().putInt("startmode", START_MODES[sel].first).apply() }
+            .setNegativeButton("Abbrechen", null).show()
+    }
+
+    // Gruppen und Reihenfolge wie auf der Einstellungsseite am PC
     private fun showSettings() = menu("Einstellungen", listOf(
-        "Tab-Ansicht: " + tabViewLabel() to { chooseTabView() },
+        "Werbeblocker" to HEADER,
         "Werbeblocker: " + (if (Blocker.enabled) "an" else "aus") + " (" + Blocker.blockedCount + " gesperrt)" to {
             Blocker.enabled = !Blocker.enabled; prefs().edit().putBoolean("adblock", Blocker.enabled).apply(); tabs.forEach { YtAds.set(it.web, Blocker.enabled) }; current?.web?.reload()
         },
-        "Tresor-Vorschläge auf Webseiten: " + (if (pwSuggest()) "an" else "aus") to {
-            prefs().edit().putBoolean("pwsuggest", !pwSuggest()).apply()
-            toast(if (pwSuggest()) "Tresor-Vorschläge sind an: Auswahl unter Anmeldefeldern und Speichern-Angebot" else "Tresor-Vorschläge sind aus")
-            current?.web?.reload()
+        "Gesponserte YouTube-Abschnitte überspringen: " + (if (prefs().getBoolean("sponsor", true)) "an" else "aus") + " (Daten: sponsor.ajay.app)" to {
+            prefs().edit().putBoolean("sponsor", !prefs().getBoolean("sponsor", true)).apply()
         },
-        "Automatischer PC-Abgleich im WLAN: " + (if (prefs().getBoolean("autosync", true)) "an" else "aus") to {
-            prefs().edit().putBoolean("autosync", !prefs().getBoolean("autosync", true)).apply()
-        },
-        "Suchvorschläge: " + (if (suggestEnabled()) "an" else "aus") to {
-            prefs().edit().putBoolean("searchsuggest", !suggestEnabled()).apply()
-        },
-        "Seiten ohne Speichern-Angebot zurücksetzen (" + neverList().size + ")" to { prefs().edit().remove("neversave").apply(); toast("Zurückgesetzt") },
-        "Seiten-Berechtigungen" to { showSitePerms() },
-        "Profil: $profile" to { showProfiles() },
+
+        "Datenschutz" to HEADER,
         "Cookie-Banner automatisch ablehnen: " + (if (prefs().getBoolean("cookiebanner", true)) "an" else "aus") + " (gilt für neu geöffnete Tabs)" to {
             prefs().edit().putBoolean("cookiebanner", !prefs().getBoolean("cookiebanner", true)).apply()
         },
         "Tracking-Parameter aus Links entfernen: " + (if (prefs().getBoolean("striptrack", true)) "an" else "aus") to {
             prefs().edit().putBoolean("striptrack", !prefs().getBoolean("striptrack", true)).apply()
         },
+        "Suchvorschläge: " + (if (suggestEnabled()) "an" else "aus") to {
+            prefs().edit().putBoolean("searchsuggest", !suggestEnabled()).apply()
+        },
+        "Seiten-Berechtigungen" to { showSitePerms() },
+        "Private Tabs mit Fingerabdruck sperren: " + (if (privLockOn()) "an" else "aus") to { togglePrivLock() },
+
+        "Tabs" to HEADER,
+        "Beim Start: " + START_MODES.first { it.first == startMode() }.second to { chooseStartMode() },
+        "Tab-Ansicht: " + tabViewLabel() to { chooseTabView() },
+
+        "Passwörter" to HEADER,
+        "Tresor-Vorschläge auf Webseiten: " + (if (pwSuggest()) "an" else "aus") to {
+            prefs().edit().putBoolean("pwsuggest", !pwSuggest()).apply()
+            toast(if (pwSuggest()) "Tresor-Vorschläge sind an: Auswahl unter Anmeldefeldern und Speichern-Angebot" else "Tresor-Vorschläge sind aus")
+            current?.web?.reload()
+        },
+        "Seiten ohne Speichern-Angebot zurücksetzen (" + neverList().size + ")" to { prefs().edit().remove("neversave").apply(); toast("Zurückgesetzt") },
+        "Tresor automatisch sperren: " + lockLabel() to { chooseLock() },
+        "Tresor-Fingerabdruck: " + (if (bioKey() != null) "an" else "aus") to { bioToggle() },
+
+        "Wiedergabe" to HEADER,
         "Audio im Hintergrund weiterspielen: " + (if (prefs().getBoolean("bgaudio", true)) "an" else "aus") to {
             val on = !prefs().getBoolean("bgaudio", true)
             prefs().edit().putBoolean("bgaudio", on).apply()
             if (on && Build.VERSION.SDK_INT >= 33) withAndroidPerm(listOf(android.Manifest.permission.POST_NOTIFICATIONS)) { }
         },
-        "Private Tabs mit Fingerabdruck sperren: " + (if (privLockOn()) "an" else "aus") to { togglePrivLock() },
-        "Gesponserte YouTube-Abschnitte überspringen: " + (if (prefs().getBoolean("sponsor", true)) "an" else "aus") + " (Daten: sponsor.ajay.app)" to {
-            prefs().edit().putBoolean("sponsor", !prefs().getBoolean("sponsor", true)).apply()
+
+        "PC und Profil" to HEADER,
+        "Automatischer PC-Abgleich im WLAN: " + (if (prefs().getBoolean("autosync", true)) "an" else "aus") to {
+            prefs().edit().putBoolean("autosync", !prefs().getBoolean("autosync", true)).apply()
         },
-        "Tresor automatisch sperren: " + lockLabel() to { chooseLock() },
-        "Tresor-Fingerabdruck: " + (if (bioKey() != null) "an" else "aus") to { bioToggle() },
         "Tresor vom PC importieren" to { importVault() },
+        "Profil: $profile" to { showProfiles() },
+
+        "Updates" to HEADER,
         "Nach Updates suchen (Version " + installedVersion() + ")" to { checkUpdate(true) }
     ))
 
