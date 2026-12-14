@@ -46,6 +46,11 @@ class DlItem(val id: Int, var url: String, var name: String, var mime: String, v
     @Volatile var note = ""
     @Volatile var gen = 0            // zaehlt bei jedem Start/Stopp hoch; alte Threads hoeren dann auf
     var cookie: String? = null       // nur im Speicher und nur fuer private Downloads
+    var referer = ""                 // Seite, von der geladen wird (viele Video-Server verlangen das)
+    var stream = false               // gestreamtes Video aus vielen Stuecken
+    var audio = ""                   // getrennte Tonspur eines Streams
+    @Volatile var segDone = 0
+    @Volatile var segTotal = 0
 }
 
 /** Eigener Downloader mit Pause und Fortsetzen (ab Android 10; aelter nutzt die Systemfunktion). */
@@ -63,6 +68,16 @@ object Downloads {
     private fun prefs() = app.getSharedPreferences("raphtor_dl", Context.MODE_PRIVATE)
     private fun dir() = File(app.filesDir, "dl").apply { mkdirs() }
     fun part(i: DlItem) = File(dir(), "${i.id}.part")
+    private fun audioPart(i: DlItem) = File(dir(), "${i.id}.ton")
+    private fun marks(i: DlItem) = File(dir(), "${i.id}.marks")
+
+    /** Wie ein Browser: innerhalb derselben Seite die ganze Adresse, sonst nur die Herkunft. */
+    fun referer(page: String, target: String): String {
+        return try {
+            val p = URL(page); val t = URL(target)
+            if (p.host == t.host) page else p.protocol + "://" + p.authority + "/"
+        } catch (e: Exception) { "" }
+    }
 
     @Synchronized
     fun init(c: Context) {
@@ -76,13 +91,14 @@ object Downloads {
                 val i = DlItem(o.getInt("id"), o.getString("url"), o.getString("name"), o.optString("mime"), o.optString("ua"), o.optString("profile", "Standard"), false, o.optLong("time"))
                 i.state = o.optInt("state", DL_PAUSED).let { if (it == DL_RUNNING) DL_PAUSED else it }
                 i.total = o.optLong("total"); i.validator = o.optString("validator"); i.uri = o.optString("uri"); i.note = o.optString("note")
-                i.done = if (i.state == DL_DONE) i.total else part(i).length()
+                i.referer = o.optString("referer"); i.stream = o.optBoolean("stream"); i.audio = o.optString("audio"); i.segDone = o.optInt("segDone"); i.segTotal = o.optInt("segTotal")
+                i.done = if (i.state == DL_DONE) i.total else part(i).length() + (if (i.stream) audioPart(i).length() else 0L)
                 items.add(i)
             }
         } catch (e: Exception) { /* leer */ }
         nextId = maxOf(prefs().getInt("nextId", 1), (items.maxOfOrNull { it.id } ?: 0) + 1)
         // Reste privater oder geloeschter Downloads wegraeumen
-        val keep = items.map { "${it.id}.part" }.toSet()
+        val keep = items.flatMap { listOf("${it.id}.part", "${it.id}.ton", "${it.id}.marks") }.toSet()
         dir().listFiles()?.forEach { if (it.name !in keep) it.delete() }
     }
 
@@ -92,15 +108,27 @@ object Downloads {
         for (i in items) {
             if (i.private) continue   // private Downloads hinterlassen keine Liste
             a.put(JSONObject().put("id", i.id).put("url", i.url).put("name", i.name).put("mime", i.mime).put("ua", i.ua).put("profile", i.profile)
-                .put("time", i.time).put("state", i.state).put("total", i.total).put("validator", i.validator).put("uri", i.uri).put("note", i.note))
+                .put("time", i.time).put("state", i.state).put("total", i.total).put("validator", i.validator).put("uri", i.uri).put("note", i.note)
+                .put("referer", i.referer).put("stream", i.stream).put("audio", i.audio).put("segDone", i.segDone).put("segTotal", i.segTotal))
         }
         prefs().edit().putString("items", a.toString()).putInt("nextId", nextId).apply()
     }
 
-    fun start(c: Context, url: String, ua: String?, mime: String?, name: String, profile: String, private: Boolean, cookie: String?) {
+    fun startStream(c: Context, url: String, audio: String, ua: String?, name: String, profile: String, private: Boolean, cookie: String?, page: String) {
+        init(c)
+        val i = synchronized(this) { DlItem(nextId++, url, name, "video/mp4", ua ?: "", profile, private, System.currentTimeMillis()) }
+        if (private) i.cookie = cookie ?: ""
+        i.stream = true; i.audio = audio; i.referer = page
+        items.add(i)
+        save()
+        run(i)
+    }
+
+    fun start(c: Context, url: String, ua: String?, mime: String?, name: String, profile: String, private: Boolean, cookie: String?, page: String) {
         init(c)
         val i = synchronized(this) { DlItem(nextId++, url, name, mime ?: "", ua ?: "", profile, private, System.currentTimeMillis()) }
         if (private) i.cookie = cookie ?: ""
+        i.referer = page
         items.add(i)
         save()
         run(i)
@@ -135,7 +163,7 @@ object Downloads {
     /** Eintrag entfernen; bei fertigen Downloads auf Wunsch auch die Datei. */
     fun remove(id: Int, deleteFile: Boolean) {
         val i = items.firstOrNull { it.id == id } ?: return
-        synchronized(i) { i.gen++; part(i).delete() }
+        synchronized(i) { i.gen++; part(i).delete(); audioPart(i).delete(); marks(i).delete() }
         if (deleteFile && i.uri.isNotEmpty()) try { app.contentResolver.delete(Uri.parse(i.uri), null, null) } catch (e: Exception) { /* schon weg */ }
         items.remove(i)
         save()
@@ -151,13 +179,13 @@ object Downloads {
     private fun work(i: DlItem, g: Int) {
         var failures = 0
         while (i.gen == g) {
-            val before = i.done
+            val before = i.done + i.segDone
             try {
-                transfer(i, g)
+                if (i.stream) transferStream(i, g) else transfer(i, g)
                 return
             } catch (e: Exception) {
                 if (i.gen != g) return
-                failures = if (i.done > before) 1 else failures + 1
+                failures = if (i.done + i.segDone > before) 1 else failures + 1
                 if (e is Fatal || failures >= 4) {
                     finish(i, g, if (e is Fatal) DL_ERROR else DL_PAUSED, if (e is Fatal) e.message ?: "Fehler" else "Verbindung unterbrochen")
                     return
@@ -169,9 +197,9 @@ object Downloads {
 
     private class Fatal(msg: String) : Exception(msg)
 
-    private fun connect(i: DlItem, from: Long): HttpURLConnection {
-        var u = URL(i.url)
-        val firstHost = u.host
+    private fun connect(i: DlItem, from: Long, url: String = i.url, range: String? = null): HttpURLConnection {
+        var u = URL(url)
+        val firstHost = URL(i.url).host
         for (hop in 0..8) {
             val c = u.openConnection() as HttpURLConnection
             c.instanceFollowRedirects = false
@@ -179,6 +207,8 @@ object Downloads {
             c.readTimeout = 30000
             c.setRequestProperty("User-Agent", i.ua)
             c.setRequestProperty("Accept-Encoding", "identity")
+            if (i.referer.isNotEmpty()) referer(i.referer, u.toString()).takeIf { it.isNotEmpty() }?.let { c.setRequestProperty("Referer", it) }
+            if (range != null) c.setRequestProperty("Range", range)
             val cookie = if (i.private) i.cookie?.takeIf { u.host == firstHost } else try { CookieManager.getInstance().getCookie(u.toString()) } catch (e: Exception) { null }
             if (!cookie.isNullOrEmpty()) c.setRequestProperty("Cookie", cookie)
             if (from > 0) {
@@ -252,6 +282,90 @@ object Downloads {
         } finally {
             c.disconnect()
         }
+    }
+
+    // ---------- Stream: Stueck fuer Stueck laden ----------
+    private fun list(i: DlItem, url: String): Hls.Playlist {
+        val c = connect(i, 0, url)
+        try {
+            val code = c.responseCode
+            if (code >= 500) throw Exception("Serverfehler $code")
+            if (code != 200) throw Fatal("Server antwortet mit $code")
+            val body = c.inputStream.bufferedReader().use { it.readText() }
+            return try { Hls.playlist(c.url.toString(), body) } catch (e: Exception) { throw Fatal(e.message ?: "Stream nicht lesbar") }
+        } finally { c.disconnect() }
+    }
+
+    private fun transferStream(i: DlItem, g: Int) {
+        val video = list(i, i.url)
+        val sound = if (i.audio.isNotEmpty()) list(i, i.audio) else null
+        val parts = video.parts.map { it to part(i) } + (sound?.parts?.map { it to audioPart(i) } ?: emptyList())
+        // In "<nr>.marks" steht die Groesse jedes fertigen Stuecks; ein angefangenes wird verworfen und neu geladen
+        var finished = 0
+        val sizes = HashMap<File, Long>()
+        if (marks(i).exists() && i.segTotal == parts.size) marks(i).readLines().forEach { line ->
+            val len = line.toLongOrNull() ?: return@forEach
+            if (finished < parts.size) { val f = parts[finished].second; sizes[f] = (sizes[f] ?: 0L) + len; finished++ }
+        }
+        if (listOf(part(i), audioPart(i)).any { it.length() < (sizes[it] ?: 0L) }) { finished = 0; sizes.clear() }
+        synchronized(i) {
+            if (i.gen != g) return
+            for (f in listOf(part(i), audioPart(i))) java.io.RandomAccessFile(f, "rw").use { it.setLength(sizes[f] ?: 0L) }
+            if (finished == 0) marks(i).delete()
+            i.segTotal = parts.size; i.segDone = finished; i.total = 0
+            i.done = part(i).length() + audioPart(i).length()
+        }
+        save()
+        val buf = ByteArray(64 * 1024)
+        while (finished < parts.size) {
+            val (seg, file) = parts[finished]
+            val range = if (seg.length > 0) "bytes=${seg.offset}-${seg.offset + seg.length - 1}" else null
+            val c = connect(i, 0, seg.url, range)
+            try {
+                val code = c.responseCode
+                if (code >= 500) throw Exception("Serverfehler $code")
+                if (code != (if (range != null) 206 else 200)) throw Fatal("Server antwortet mit $code")
+                val before = file.length()
+                var written = 0L
+                try {
+                    FileOutputStream(file, true).use { out ->
+                        c.inputStream.use { input ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                synchronized(i) { if (i.gen != g) return; out.write(buf, 0, n); written += n; i.done += n }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    synchronized(i) { if (i.gen == g) java.io.RandomAccessFile(file, "rw").use { it.setLength(before) } }
+                    i.done = part(i).length() + audioPart(i).length()
+                    throw e
+                }
+                synchronized(i) { if (i.gen != g) return; marks(i).appendText("$written\n"); finished++; i.segDone = finished }
+                if (finished % 10 == 0) save()
+            } finally { c.disconnect() }
+        }
+        i.note = "Wird zusammengesetzt"
+        val mp4 = File(dir(), "${i.id}.mux")
+        try {
+            Hls.toMp4(if (sound != null) listOf(part(i), audioPart(i)) else listOf(part(i)), mp4)
+            synchronized(i) {
+                if (i.gen != g) { mp4.delete(); return }
+                part(i).delete(); if (!mp4.renameTo(part(i))) throw Fatal("Speichern fehlgeschlagen")
+            }
+        } catch (e: Exception) {
+            mp4.delete()
+            if (e is Fatal) throw e
+            if (sound != null) throw Fatal("Bild und Ton lassen sich nicht zusammensetzen")
+            // ohne Umpacken speichern: die Stuecke hintereinander sind selbst abspielbar
+            i.name = i.name.substringBeforeLast('.') + (if (video.fragmented) ".mp4" else ".ts")
+            i.mime = if (video.fragmented) "video/mp4" else "video/mp2t"
+        }
+        i.note = ""
+        marks(i).delete(); audioPart(i).delete()
+        i.total = part(i).length(); i.done = i.total
+        complete(i, g)
     }
 
     private fun complete(i: DlItem, g: Int) {
@@ -330,9 +444,9 @@ object Downloads {
 
     // ---------- Anzeige ----------
     fun size(b: Long): String = Formatter.formatShortFileSize(app, b)
-    fun percent(i: DlItem): Int = if (i.total > 0) (i.done * 100 / i.total).toInt().coerceIn(0, 100) else -1
+    fun percent(i: DlItem): Int = if (i.total > 0) (i.done * 100 / i.total).toInt().coerceIn(0, 100) else if (i.stream && i.segTotal > 0) i.segDone * 100 / i.segTotal else -1
     fun status(i: DlItem): String {
-        val amount = if (i.total > 0) "${size(i.done)} von ${size(i.total)} (${percent(i)} %)" else size(i.done)
+        val amount = if (i.total > 0) "${size(i.done)} von ${size(i.total)} (${percent(i)} %)" else if (i.stream && i.segTotal > 0) "${size(i.done)} (${percent(i)} %)" else size(i.done)
         val s = when (i.state) {
             DL_RUNNING -> "Lädt … $amount"
             DL_PAUSED -> "Pausiert · $amount"

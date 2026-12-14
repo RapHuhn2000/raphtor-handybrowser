@@ -47,11 +47,11 @@ object Motion {
     }
 
     /** Zur Seite wischen zum Schliessen; Antippen und langes Druecken bleiben erhalten. */
-    fun swipeAway(v: View, onGone: () -> Unit) {
+    fun swipeAway(v: View, onGone: () -> Unit): View.OnTouchListener {
         val slop = ViewConfiguration.get(v.context).scaledTouchSlop
         var x = 0f; var y = 0f; var dragging = false
         var speed: android.view.VelocityTracker? = null
-        v.setOnTouchListener { view, ev ->
+        val listener = View.OnTouchListener { view, ev ->
             // Bildschirm-Koordinaten, sonst zittert die Geschwindigkeit, weil sich die Ansicht mitbewegt
             val moved = MotionEvent.obtain(ev).apply { setLocation(ev.rawX, ev.rawY) }
             when (ev.actionMasked) {
@@ -95,5 +95,7 @@ object Motion {
                 else -> { moved.recycle(); dragging }
             }
         }
+        v.setOnTouchListener(listener)
+        return listener
     }
 }

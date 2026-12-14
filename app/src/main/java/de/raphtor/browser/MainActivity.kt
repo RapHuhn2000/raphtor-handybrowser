@@ -58,6 +58,7 @@ const val ACT_VOICE = "de.raphtor.browser.VOICE"
 const val ACT_LENS = "de.raphtor.browser.LENS"
 private val TRACK_PARAMS = setOf("fbclid", "gclid", "gclsrc", "dclid", "msclkid", "mc_eid", "mc_cid", "igshid", "yclid", "twclid", "_hsenc", "_hsmi", "mkt_tok", "vero_id", "wickedid", "oly_enc_id", "oly_anon_id", "ttclid", "li_fat_id")
 private const val ERR_TITLE = "Seite nicht erreichbar"
+private val MEDIA_PATH = Regex("\\.(mp4|webm|mov|mkv|m3u8|mp3|m4a)$", RegexOption.IGNORE_CASE)
 
 class Tab(val web: WebView, val private: Boolean = false) {
     var holder: androidx.swiperefreshlayout.widget.SwipeRefreshLayout? = null
@@ -68,6 +69,7 @@ class Tab(val web: WebView, val private: Boolean = false) {
     var saved: Bundle? = null    // entladener Tab: Zurueck-Verlauf bis zum naechsten Anzeigen
     var lastUsed = 0L
     var onVisible: (() -> Unit)? = null
+    val media: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet<String>())  // Video-/Ton-Adressen dieser Seite
     var lens = false   // Kamerasuche: Zwischenseite nach dem Ergebnis aus dem Zurueck-Verlauf nehmen
 }
 
@@ -193,8 +195,27 @@ class MainActivity : Activity() {
         updatePrivLock()
     }
 
+    private var stopped = false
+    override fun onStart() {
+        super.onStart()
+        stopped = false
+    }
+
+    // Wird das kleine Fenster geschlossen (statt wieder vergroessert), Video anhalten; sonst liefe es unsichtbar weiter
+    override fun onPictureInPictureModeChanged(inPip: Boolean, config: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(inPip, config)
+        if (inPip) return
+        privHandler.postDelayed({
+            if (!stopped) return@postDelayed
+            val w = current?.web ?: return@postDelayed
+            if (customView != null) closeFullscreen()
+            privHandler.postDelayed({ w.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null) }, 600)
+        }, 400)
+    }
+
     override fun onStop() {
         super.onStop()
+        stopped = true
         privUnlocked = false
         updatePrivLock()
         lockCover?.tag = "neu"   // beim Zurueckkommen wieder von selbst fragen
@@ -204,6 +225,7 @@ class MainActivity : Activity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && lockCover != null) updatePrivLock()
+        if (hasFocus && customView != null) statusBar(false)
     }
 
     override fun onUserLeaveHint() {
@@ -445,11 +467,23 @@ class MainActivity : Activity() {
         col.addView(thumbView(t), LinearLayout.LayoutParams(-1, thumbH))
         card.addView(col)
         card.setOnClickListener { openFromOverview(t, card) }
-        Motion.touch(card, 14); Motion.swipeAway(card) { closeTab(t); showTabs() }
+        Motion.touch(card, 14); sortable(card, t, Motion.swipeAway(card) { closeTab(t); showTabs() })
         return card
     }
 
+    private val tabViews = ArrayList<Pair<View, Tab>>()
+
+    private fun sortable(v: View, t: Tab, swipe: View.OnTouchListener) {
+        tabViews.add(v to t)
+        Reorder.attach(v, swipe, { tabViews.filter { it.second.private == t.private }.map { it.first } }) { target ->
+            val other = tabViews.firstOrNull { it.first === target }?.second ?: return@attach
+            val to = tabs.indexOf(other)
+            if (to >= 0 && tabs.remove(t)) { tabs.add(to.coerceAtMost(tabs.size), t); saveTabs(false); showTabs() }
+        }
+    }
+
     private fun tabsBody(): View {
+        tabViews.clear()
         val mode = globalPrefs().getString("tabview", "raster")
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(10), dp(10), dp(24)) }
         fun section(list: List<Tab>) { when (mode) {
@@ -473,7 +507,7 @@ class MainActivity : Activity() {
                 row.addView(col)
                 row.addView(roundBtn("\u2715", 16) { closeTab(t); showTabs() })
                 row.setOnClickListener { openFromOverview(t, row) }
-                Motion.touch(row, 12); Motion.swipeAway(row) { closeTab(t); showTabs() }
+                Motion.touch(row, 12); sortable(row, t, Motion.swipeAway(row) { closeTab(t); showTabs() })
                 box.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
             }
         } }
@@ -1007,7 +1041,8 @@ class MainActivity : Activity() {
     // ---------- Tabs ----------
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(priv: Boolean = false): WebView {
-        val w = WebView(this)
+        // Eigenes Thema je Webansicht, damit sich "hell" pro Seite umschalten laesst (siehe applyDark)
+        val w = WebView(android.view.ContextThemeWrapper(this, R.style.WebDark))
         if (priv) androidx.webkit.WebViewCompat.setProfile(w, PRIV_PROFILE) // eigener, getrennter Speicher wie Chrome-Inkognito
         w.setBackgroundColor(BG)
         w.settings.apply {
@@ -1080,6 +1115,7 @@ class MainActivity : Activity() {
         tab.holder = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
             setColorSchemeColors(ACCENT); setProgressBackgroundColorSchemeColor(BAR)
             setOnRefreshListener { w.reload(); postDelayed({ isRefreshing = false }, 4000) }
+            isEnabled = (w.url ?: tab.url) != START
             addView(w, ViewGroup.LayoutParams(-1, -1))
         }
         tab.url = url
@@ -1101,6 +1137,7 @@ class MainActivity : Activity() {
                 if (!req.isForMainFrame && host != null && Blocker.isBlocked(host)) {
                     return android.webkit.WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), java.io.ByteArrayInputStream(ByteArray(0)))
                 }
+                if (MEDIA_PATH.containsMatchIn(req.url.path ?: "") && tab.media.size < 60) tab.media.add(req.url.toString())
                 return null
             }
             override fun onReceivedError(view: WebView, req: WebResourceRequest, err: android.webkit.WebResourceError) {
@@ -1123,6 +1160,8 @@ class MainActivity : Activity() {
             }
             override fun onPageCommitVisible(view: WebView, url: String) { tab.onVisible?.invoke(); tab.onVisible = null }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                tab.media.clear()
+                tab.holder?.isEnabled = url != START // auf der Startseite stoert Ziehen-zum-Neuladen beim Verschieben
                 applyDark(view, Uri.parse(url).host)
                 tab.url = url
                 if (tab === current) updateAddress(tab)
@@ -1176,15 +1215,11 @@ class MainActivity : Activity() {
             override fun onCloseWindow(window: WebView) { tabs.firstOrNull { it.web === window }?.let { closeTab(it) } }
             override fun onShowCustomView(view: View, cb: CustomViewCallback) {
                 customView = view; customCallback = cb
-                (window.decorView as ViewGroup).addView(view, ViewGroup.LayoutParams(-1, -1))
                 view.setBackgroundColor(Color.BLACK)
+                fullscreenBars(view)
                 try { setPictureInPictureParams(pipParams(true)) } catch (e: Exception) { /* ohne Bild-in-Bild */ }
             }
-            override fun onHideCustomView() {
-                customView?.let { (window.decorView as ViewGroup).removeView(it) }
-                customView = null; customCallback?.onCustomViewHidden(); customCallback = null
-                try { setPictureInPictureParams(pipParams(false)) } catch (e: Exception) { /* egal */ }
-            }
+            override fun onHideCustomView() { closeFullscreen() }
         }
         tabs.add(tab)
         if (lazy) {
@@ -1419,7 +1454,7 @@ class MainActivity : Activity() {
             if (Downloads.supported && (url.startsWith("http://") || url.startsWith("https://"))) {
                 // Fortschritt und Pause brauchen die Benachrichtigung
                 if (Build.VERSION.SDK_INT >= 33) withAndroidPerm(listOf(android.Manifest.permission.POST_NOTIFICATIONS)) { }
-                Downloads.start(this, url, ua, mime, name, profile, priv, if (priv) cm.getCookie(url) else null)
+                Downloads.start(this, url, ua, mime, name, profile, priv, if (priv) cm.getCookie(url) else null, current?.web?.url ?: "")
                 Toast.makeText(this, "Download: $name", Toast.LENGTH_SHORT).show()
                 return
             }
@@ -1427,6 +1462,7 @@ class MainActivity : Activity() {
                 .setMimeType(mime)
                 .addRequestHeader("User-Agent", ua ?: "")
                 .addRequestHeader("Cookie", cm.getCookie(url) ?: "")
+                .addRequestHeader("Referer", Downloads.referer(current?.web?.url ?: "", url))
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
             myDownloads.add((getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(r))
@@ -1752,6 +1788,11 @@ class MainActivity : Activity() {
         syncRow.addView(TextView(this).apply { text = "Am PC den Passwortmanager entsperren, beide im selben WLAN."; setTextColor(SUB); textSize = 11f })
         syncRow.setOnClickListener { dlg.dismiss(); showSync() }
         box.addView(syncRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        val here = current?.web?.url?.takeIf { it.startsWith("http") }?.let { Uri.parse(it).host }
+        if (here != null && Vault.findForHost(here).isNotEmpty()) box.addView(TextView(this).apply {
+            text = "⤵ Auf $here einfügen"; setTextColor(TEXT); textSize = 15f; setPadding(dp(14), dp(12), dp(14), dp(12)); background = flat(0x337C5CFF, 12)
+            setOnClickListener { dlg.dismiss(); autofill() }
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         if (list.isEmpty()) box.addView(TextView(this).apply { text = "Noch keine Einträge."; setTextColor(SUB); setPadding(dp(12), dp(12), dp(12), dp(12)) })
         for (e in list) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10)) }
@@ -2179,32 +2220,59 @@ class MainActivity : Activity() {
         icons2.addView(symbol("\uD83D\uDD0D", "Auf Seite") { showFind() })
         icons2.addView(symbol("\uD83C\uDF10", "\u00DCbersetzen") { translatePage() })
         card.addView(icons2, LinearLayout.LayoutParams(-1, -2))
-        fun line() = card.addView(View(this).apply { setBackgroundColor(0x22FFFFFF) }, LinearLayout.LayoutParams(-1, dp(1)).apply { setMargins(dp(8), dp(4), dp(8), dp(4)) })
-        fun item(label: String, color: Int = TEXT, fn: () -> Unit) = card.addView(TextView(this).apply {
-            text = label; setTextColor(color); textSize = 15f; setPadding(dp(14), dp(10), dp(14), dp(10)); setOnClickListener { run(fn) }
-            Motion.touch(this)
-        })
+        // Eintraege sammeln; die Reihenfolge darf der Nutzer durch Ziehen aendern
+        val entries = LinkedHashMap<String, View>()
+        var lines = 0
+        fun line() { entries["-" + (++lines)] = View(this).apply { setBackgroundColor(0x22FFFFFF); layoutParams = LinearLayout.LayoutParams(-1, dp(1)).apply { setMargins(dp(8), dp(4), dp(8), dp(4)) } } }
+        fun item(id: String, label: String, color: Int = TEXT, fn: () -> Unit) {
+            entries[id] = TextView(this).apply {
+                text = label; setTextColor(color); textSize = 15f; setPadding(dp(14), dp(10), dp(14), dp(10)); setOnClickListener { run(fn) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                Motion.touch(this)
+            }
+        }
         line()
-        item("Neuer Tab") { newTab(START) }
-        item("Neuer privater Tab") { newTab(START, true, true) }
-        item("Bild-in-Bild (Video klein weiterschauen)") { startPip() }
-        item("Video / Audio dieser Seite laden") { pageMedia() }
+        item("neu", "Neuer Tab") { newTab(START) }
+        item("privat", "Neuer privater Tab") { newTab(START, true, true) }
+        // Bild-in-Bild und Laden sitzen als Knoepfe am Videoplayer; hier nur, wenn das Geraet das nicht kann
+        if (!Media.supported) {
+            item("pip", "Bild-in-Bild (Video klein weiterschauen)") { startPip() }
+            item("medien", "Video / Audio dieser Seite laden") { pageMedia() }
+        }
         val curHost = try { Uri.parse(current?.web?.url ?: "").host } catch (e: Exception) { null }
-        if (curHost != null && current?.web?.url?.startsWith("http") == true) item("Freigaben dieser Seite") { sitePerms(curHost) }
-        if (curHost != null) item("Dunkelmodus hier: " + (if (curHost in noDark()) "aus" else "an")) { toggleDark(curHost) }
-        item("Lesezeichen") { showList("Lesezeichen", "bookmarks", "Alle l\u00f6schen") }
-        item("Verlauf") { showHistory() }
-        item("Downloads") { showDownloads() }
+        if (curHost != null && current?.web?.url?.startsWith("http") == true) item("freigaben", "Freigaben dieser Seite") { sitePerms(curHost) }
+        if (!curHost.isNullOrEmpty()) item("dunkel","Dunkelmodus hier: " + (if (darkOff(curHost)) "aus" else "an")) { toggleDark(curHost) }
+        item("lesezeichen", "Lesezeichen") { showList("Lesezeichen", "bookmarks", "Alle l\u00f6schen") }
+        item("verlauf", "Verlauf") { showHistory() }
+        item("downloads", "Downloads") { showDownloads() }
         line()
-        item("Als PDF speichern / drucken") { printPage() }
-        item("QR-Code dieser Seite zeigen") { showQr() }
-        item("QR-Code scannen") { scanQr() }
+        item("pdf", "Als PDF speichern / drucken") { printPage() }
+        item("qrzeigen", "QR-Code teilen / scannen") { showQr() }
         line()
-        item("\uD83D\uDD11  Passw\u00f6rter") { showVault() }
-        item("Anmeldedaten einf\u00fcgen") { autofill() }
+        item("tresor", "\uD83D\uDD11  Passw\u00f6rter") { showVault() }
         line()
-        item("Einstellungen") { showSettings() }
-        item("Alle Tabs schlie\u00dfen", SUB) { tabs.toList().forEach { closeTab(it) } }
+        item("einstellungen", "Einstellungen") { showSettings() }
+        item("alletabs", "Alle Tabs schlie\u00dfen", SUB) { tabs.toList().forEach { closeTab(it) } }
+
+        val fixed = card.childCount // die Symbolleisten oben bleiben
+        val all = listOf("-1", "neu", "privat", "pip", "medien", "freigaben", "dunkel", "lesezeichen", "verlauf", "downloads", "-2", "pdf", "qrzeigen", "qrscan", "-3", "tresor", "autofill", "-4", "einstellungen", "alletabs")
+        fun order(): MutableList<String> {
+            val saved = (globalPrefs().getString("menuorder", "") ?: "").split(",").filter { it in all }
+            return (saved + all.filter { it !in saved }).toMutableList()
+        }
+        fun fill() {
+            while (card.childCount > fixed) card.removeViewAt(fixed)
+            order().forEach { id -> entries[id]?.let { card.addView(it) } }
+        }
+        fill()
+        for ((id, v) in entries) if (!id.startsWith("-")) Reorder.attach(v, null, { entries.values.toList() }) { target ->
+            val to = entries.entries.firstOrNull { it.value === target }?.key ?: return@attach
+            val list = order()
+            val at = list.indexOf(to)
+            list.remove(id); list.add(at.coerceIn(0, list.size), id)
+            globalPrefs().edit().putString("menuorder", list.joinToString(",")).apply()
+            fill()
+        }
 
         val sv = ScrollView(this).apply { addView(card) }
         val width = minOf(dp(260), resources.displayMetrics.widthPixels - dp(24))
@@ -2221,8 +2289,17 @@ class MainActivity : Activity() {
     // ---------- Dunkelmodus pro Seite (falls eine Seite dadurch schwarz bleibt) ----------
     private fun noDark(): Set<String> = prefs().getStringSet("nodark", emptySet()) ?: emptySet()
 
+    // www.seite.de und m.seite.de zaehlen als dieselbe Seite
+    private fun siteKey(host: String) = host.lowercase().removePrefix("www.").removePrefix("m.")
+
+    private fun darkOff(host: String) = siteKey(host).let { key -> noDark().any { siteKey(it) == key } }
+
     private fun applyDark(w: WebView, host: String?) {
-        val on = host == null || host !in noDark()
+        val on = host.isNullOrEmpty() || !darkOff(host)
+        // Helles Thema: die Seite bekommt "prefers-color-scheme: light", sonst bliebe ihr eigenes Dunkeldesign aktiv
+        w.context.theme.applyStyle(if (on) R.style.WebDark else R.style.WebLight, true)
+        w.setBackgroundColor(if (on) BG else Color.WHITE) // Seiten ohne eigene Hintergrundfarbe
+        w.dispatchConfigurationChanged(resources.configuration) // Webansicht liest das Thema neu
         if (Build.VERSION.SDK_INT >= 33) w.settings.isAlgorithmicDarkeningAllowed = on
         else if (Build.VERSION.SDK_INT >= 29) {
             @Suppress("DEPRECATION")
@@ -2231,11 +2308,13 @@ class MainActivity : Activity() {
     }
 
     private fun toggleDark(host: String) {
+        val key = siteKey(host)
         val set = HashSet(noDark())
-        if (!set.remove(host)) set.add(host)
+        val wasOff = set.removeAll { siteKey(it) == key }
+        if (!wasOff) set.add(key)
         prefs().edit().putStringSet("nodark", set).apply()
         current?.web?.let { applyDark(it, host); it.reload() }
-        toast("Dunkelmodus für $host: " + (if (host in set) "aus" else "an"))
+        toast("Dunkelmodus für $key: " + (if (wasOff) "an" else "aus"))
     }
 
     // ---------- Fehlerseite statt leerer Seite ----------
@@ -2320,7 +2399,8 @@ class MainActivity : Activity() {
 
     private fun saveMedia(url: String, ua: String?) {
         when {
-            isReal(url) && !Regex("\\.(m3u8|mpd)(\\?.*)?$", RegexOption.IGNORE_CASE).containsMatchIn(url) -> download(url, ua, null, null)
+            isReal(url) && isStream(url) -> loadStream(url, ua)
+            isReal(url) && !url.substringBefore('?').endsWith(".mpd", true) -> download(url, ua, null, null)
             url.startsWith("data:") -> saveDataUrl(url)
             url.startsWith("blob:") -> toast("Dieses Medium wird von der Seite als Datenstrom geliefert und lässt sich so nicht direkt laden.")
             else -> toast("Dieses Medium lässt sich nicht direkt laden (Streaming).")
@@ -2444,6 +2524,8 @@ class MainActivity : Activity() {
 
     private fun extraScripts(w: WebView) {
         Sponsor.attach(w) { prefs().getBoolean("sponsor", true) }
+        YtAds.set(w, prefs().getBoolean("adblock", true))
+        Media.attach(w, ::onMediaButton)
         try {
             if (prefs().getBoolean("cookiebanner", true) &&
                 androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
@@ -2547,7 +2629,11 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     // ---------- QR-Code ----------
     private fun showQr() {
         val u = current?.web?.url ?: ""
-        if (!u.startsWith("http")) { toast("Öffne zuerst eine Webseite"); return }
+        if (!u.startsWith("http")) {
+            darkDialog().setTitle("QR-Code").setMessage("Zum Teilen zuerst eine Webseite öffnen.")
+                .setPositiveButton("Code scannen") { _, _ -> scanQr() }.setNegativeButton("Schließen", null).show()
+            return
+        }
         val matrix = try {
             com.google.zxing.qrcode.QRCodeWriter().encode(u, com.google.zxing.BarcodeFormat.QR_CODE, 640, 640,
                 mapOf(com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8", com.google.zxing.EncodeHintType.MARGIN to 2))
@@ -2557,7 +2643,22 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(20), dp(12), dp(20), 0) }
         box.addView(ImageView(this).apply { setImageBitmap(bmp); adjustViewBounds = true }, LinearLayout.LayoutParams(dp(260), dp(260)))
         box.addView(TextView(this).apply { text = u; setTextColor(SUB); textSize = 12f; maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, 0) })
-        darkDialog().setTitle("QR-Code dieser Seite").setView(box).setPositiveButton("Fertig", null).show()
+        darkDialog().setTitle("Seite als QR-Code teilen").setView(box)
+            .setPositiveButton("Bild senden") { _, _ -> shareQr(bmp, u) }
+            .setNeutralButton("Code scannen") { _, _ -> scanQr() }
+            .setNegativeButton("Fertig", null).show()
+    }
+
+    private fun shareQr(bmp: Bitmap, link: String) {
+        try {
+            val f = File(File(cacheDir, "images").apply { mkdirs() }, "qr.png")
+            f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", f)
+            val send = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri).putExtra(Intent.EXTRA_TEXT, link)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            send.clipData = android.content.ClipData.newRawUri("QR-Code", uri)
+            startActivity(Intent.createChooser(send, "QR-Code senden").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        } catch (e: Exception) { toast("Senden nicht möglich") }
     }
 
     private fun scanQr() {
@@ -2699,7 +2800,26 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     }
 
     private fun enterPip() {
-        try { enterPictureInPictureMode(pipParams(false)) } catch (e: Exception) { toast("Bild-in-Bild ist nicht möglich") }
+        // true: auch nach dem Zurueckkommen soll die Home-Geste im Vollbild wieder verkleinern
+        try { enterPictureInPictureMode(pipParams(true)) } catch (e: Exception) { toast("Bild-in-Bild ist nicht möglich") }
+    }
+
+    // Knoepfe am Videoplayer (Media.kt). Nur direkt nach einer echten Beruehrung, damit eine Seite nichts von selbst ausloest.
+    private fun onMediaButton(w: WebView, msg: String, mainFrame: Boolean) {
+        if (w !== current?.web || System.currentTimeMillis() - lastTouch > 1500) return
+        if (msg == "pip") {
+            // Die Seite schaltet das Video selbst ins Vollbild; danach klein weiterschauen
+            privHandler.postDelayed({ if (customView != null) enterPip() else toast("Bild-in-Bild geht bei diesem Video nicht") }, 600)
+        } else if (msg.startsWith("dl|")) {
+            val src = msg.substring(3)
+            val load = {
+                if (isReal(src) && !isYouTube(src) && !src.substringBefore('?').endsWith(".mpd", true)) saveMedia(src, w.settings.userAgentString)
+                else pageMedia()
+            }
+            if (mainFrame) load()
+            else darkDialog().setTitle("Video herunterladen?").setMessage("Aus einem eingebetteten Player" + (Uri.parse(src).host?.let { " von $it" } ?: ""))
+                .setPositiveButton("Laden") { _, _ -> load() }.setNegativeButton("Abbrechen", null).show()
+        }
     }
 
     private fun startPip() {
@@ -2714,26 +2834,76 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     }
 
     // ---------- Videos und Audio der Seite laden ----------
+    private fun isYouTube(u: String): Boolean {
+        val h = Uri.parse(u).host ?: return false
+        return h == "youtu.be" || h == "youtube.com" || h.endsWith(".youtube.com") || h.endsWith(".googlevideo.com") || h.endsWith("youtube-nocookie.com")
+    }
+
+    private fun isStream(u: String) = u.substringBefore('?').endsWith(".m3u8", true)
+
     private fun pageMedia() {
-        val w = current?.web ?: return
-        val js = "(function(){var o=[];document.querySelectorAll('video,audio').forEach(function(m){var s=m.currentSrc||m.src||'';if(!s){var so=m.querySelector('source');if(so)s=so.src||''}if(s)o.push(m.tagName.toLowerCase()+'|'+s)});return JSON.stringify(o)})()"
+        val tab = current ?: return
+        val w = tab.web
+        if (isYouTube(w.url ?: tab.url)) { toast("YouTube-Videos lassen sich nicht laden: YouTube untersagt das und schützt die Dateien."); return }
+        val js = "(function(){var o=[];document.querySelectorAll('video,audio,video source,audio source').forEach(function(m){var s=m.currentSrc||m.src||'';if(s)o.push(s)});return JSON.stringify(o)})()"
         w.evaluateJavascript(js) { r ->
-            val list = ArrayList<Pair<String, String>>()
+            val page = ArrayList<String>()
             try {
-                val str = org.json.JSONTokener(r ?: "\"[]\"").nextValue() as? String ?: "[]"
-                val a = org.json.JSONArray(str)
-                for (i in 0 until a.length()) { val p = a.getString(i); list.add(p.substringBefore("|") to p.substringAfter("|")) }
+                val a = org.json.JSONArray(org.json.JSONTokener(r ?: "\"[]\"").nextValue() as? String ?: "[]")
+                for (i in 0 until a.length()) page.add(a.getString(i))
             } catch (e: Exception) { /* leer */ }
-            val uniq = list.distinctBy { it.second }
-            val usable = uniq.filter { isReal(it.second) }
+            val seen = synchronized(tab.media) { tab.media.toList() }
+            // Bei Streams zaehlt nur die zuerst geladene Liste (die Hauptliste), nicht ihre Stuecke
+            val master = seen.firstOrNull { isStream(it) }
+            val found = LinkedHashSet<String>(page)
+            if (master != null) found.add(master) else found.addAll(seen)
+            val usable = found.filter { (isReal(it) || it.startsWith("data:")) && !(isReal(it) && isYouTube(it)) && !it.substringBefore('?').endsWith(".mpd", true) }
             when {
-                usable.isEmpty() -> toast(if (uniq.isEmpty()) "Kein Video oder Audio auf dieser Seite gefunden" else "Diese Medien werden als Datenstrom geliefert und lassen sich nicht direkt laden.")
-                usable.size == 1 -> saveMedia(usable[0].second, w.settings.userAgentString)
-                else -> menu("Welches laden?", usable.mapIndexed { i, m ->
-                    ((if (m.first == "audio") "Audio " else "Video ") + (i + 1) + " \u00B7 " + (Uri.parse(m.second).host ?: "")) to { saveMedia(m.second, w.settings.userAgentString) }
+                usable.isEmpty() -> toast(if (found.isEmpty()) "Kein Video gefunden. Starte das Video kurz und versuche es dann erneut." else "Dieses Video wird so übertragen, dass es sich nicht laden lässt.")
+                usable.size == 1 -> saveMedia(usable[0], w.settings.userAgentString)
+                else -> menu("Welches laden?", usable.take(12).mapIndexed { n, u ->
+                    val name = Uri.parse(u).lastPathSegment?.takeLast(34) ?: Uri.parse(u).host ?: "Medium"
+                    ("${n + 1}. " + (if (isStream(u)) "Stream: " else "") + name) to { saveMedia(u, w.settings.userAgentString) }
                 })
             }
         }
+    }
+
+    /** Gestreamtes Video: Qualitaet waehlen, dann als MP4 laden. */
+    private fun loadStream(url: String, ua: String?) {
+        if (!Downloads.supported) { toast("Gestreamte Videos lassen sich erst ab Android 10 laden"); return }
+        val tab = current ?: return
+        val priv = tab.private
+        val page = tab.web.url ?: tab.url
+        val cm = if (priv && privSupported()) androidx.webkit.ProfileStore.getInstance().getOrCreateProfile(PRIV_PROFILE).cookieManager else CookieManager.getInstance()
+        val cookie = cm.getCookie(url)
+        val base = tab.title.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ").replace(Regex("\\s+"), " ").trim().take(80).ifBlank { "video" }
+        fun begin(video: String, audio: String) {
+            if (Build.VERSION.SDK_INT >= 33) withAndroidPerm(listOf(android.Manifest.permission.POST_NOTIFICATIONS)) { }
+            Downloads.startStream(this, video, audio, ua, "$base.mp4", profile, priv, if (priv) cookie else null, page)
+            toast("Download: $base.mp4")
+        }
+        toast("Video wird geprüft …")
+        Thread {
+            try {
+                val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 10000; c.readTimeout = 10000
+                c.setRequestProperty("User-Agent", ua ?: "")
+                c.setRequestProperty("Referer", Downloads.referer(page, url))
+                if (!cookie.isNullOrEmpty()) c.setRequestProperty("Cookie", cookie)
+                if (c.responseCode != 200) throw Exception("Server antwortet mit " + c.responseCode)
+                val text = c.inputStream.bufferedReader().use { it.readText() }
+                val variants = Hls.variants(c.url.toString(), text)
+                if (variants.isEmpty()) Hls.playlist(c.url.toString(), text) // prueft Schutz und Livestream
+                runOnUiThread {
+                    when {
+                        variants.isEmpty() -> begin(url, "")
+                        variants.size == 1 -> begin(variants[0].url, variants[0].audio)
+                        else -> menu("Qualität", variants.take(8).map { v -> v.label to { begin(v.url, v.audio) } })
+                    }
+                }
+            } catch (e: Exception) { runOnUiThread { toast("Laden nicht möglich: " + (e.message ?: "")) } }
+        }.start()
     }
 
     // ---------- Suchen auf der Seite ----------
@@ -2944,7 +3114,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     private fun showSettings() = menu("Einstellungen", listOf(
         "Tab-Ansicht: " + tabViewLabel() to { chooseTabView() },
         "Werbeblocker: " + (if (Blocker.enabled) "an" else "aus") + " (" + Blocker.blockedCount + " gesperrt)" to {
-            Blocker.enabled = !Blocker.enabled; prefs().edit().putBoolean("adblock", Blocker.enabled).apply(); current?.web?.reload()
+            Blocker.enabled = !Blocker.enabled; prefs().edit().putBoolean("adblock", Blocker.enabled).apply(); tabs.forEach { YtAds.set(it.web, Blocker.enabled) }; current?.web?.reload()
         },
         "Tresor-Vorschläge auf Webseiten: " + (if (pwSuggest()) "an" else "aus") to {
             prefs().edit().putBoolean("pwsuggest", !pwSuggest()).apply()
@@ -2981,12 +3151,84 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         "Nach Updates suchen (Version " + installedVersion() + ")" to { checkUpdate(true) }
     ))
 
+    // Vollbild immer hier verlassen: sonst bleibt "beim Verlassen automatisch klein weiterschauen" an
+    // und beim naechsten Wechsel landet der ganze Browser im kleinen Fenster
+    private fun closeFullscreen() {
+        customView?.let { v ->
+            val box = v.parent as? ViewGroup
+            box?.removeView(v)
+            box?.let { (window.decorView as ViewGroup).removeView(it) }
+        }
+        customView = null
+        val cb = customCallback; customCallback = null
+        cb?.onCustomViewHidden()
+        statusBar(true)
+        fullscreenClosedAt = android.os.SystemClock.uptimeMillis()
+        try { setPictureInPictureParams(pipParams(false)) } catch (e: Exception) { /* egal */ }
+    }
+
+    // Im Vollbild verschwindet die Statusleiste (sie laege sonst ueber den Knoepfen oben im Player).
+    // Die Navigationsleiste bleibt, damit ein Tipp auf Zurueck genuegt; das Video endet darueber.
+    private fun fullscreenBars(view: View) {
+        statusBar(false)
+        val box = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        box.addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
+        (window.decorView as ViewGroup).addView(box, ViewGroup.LayoutParams(-1, -1))
+        // Bei jeder Groessenaenderung (Drehen, kleines Fenster) den Platz fuer die Navigationsleiste neu setzen
+        box.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> box.post { navSpace(view) } }
+    }
+
+    private fun navSpace(view: View) {
+        val lp = view.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        var left = 0; var right = 0; var bottom = 0
+        val insets = window.decorView.rootWindowInsets
+        if (insets != null && !isInPictureInPictureMode) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val n = insets.getInsets(android.view.WindowInsets.Type.navigationBars())
+                left = n.left; right = n.right; bottom = n.bottom
+            } else @Suppress("DEPRECATION") {
+                left = insets.systemWindowInsetLeft; right = insets.systemWindowInsetRight; bottom = insets.systemWindowInsetBottom
+            }
+        }
+        if (lp.leftMargin == left && lp.rightMargin == right && lp.bottomMargin == bottom) return
+        lp.setMargins(left, 0, right, bottom)
+        view.layoutParams = lp
+    }
+
+    private fun statusBar(show: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val c = window.insetsController ?: return
+            if (show) c.show(android.view.WindowInsets.Type.statusBars())
+            else {
+                c.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                c.hide(android.view.WindowInsets.Type.statusBars())
+            }
+        } else if (show) window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        else window.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+    }
+
+    // Zurueck im Vollbild selbst abfangen: sonst beendet das Videofenster das Vollbild und derselbe
+    // Tastendruck blaettert danach noch eine Seite zurueck
+    private var backForFullscreen = false
+    private var fullscreenClosedAt = 0L
+    override fun dispatchKeyEvent(e: android.view.KeyEvent): Boolean {
+        if (e.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+            if (e.action == android.view.KeyEvent.ACTION_DOWN && customView != null && lockCover == null) backForFullscreen = true
+            if (backForFullscreen) {
+                if (e.action == android.view.KeyEvent.ACTION_UP) { backForFullscreen = false; closeFullscreen() }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(e)
+    }
+
     // ---------- Zurueck-Taste ----------
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (lockCover != null) { leaveLocked(); return }
+        if (android.os.SystemClock.uptimeMillis() - fullscreenClosedAt < 600) return   // derselbe Druck hat gerade das Vollbild beendet
         if (overlayView == null && findBar.visibility == View.VISIBLE) { hideFind(); return }
-        if (customView != null) { (customCallback)?.onCustomViewHidden(); (window.decorView as ViewGroup).removeView(customView); customView = null; return }
+        if (customView != null) { closeFullscreen(); return }
         if (overlayView != null) { closeOverlay(); return }
         if (address.hasFocus()) { address.clearFocus(); hideKeyboard(); return }
         val t = current

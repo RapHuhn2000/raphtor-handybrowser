@@ -4,6 +4,9 @@
         <item name="android:statusBarColor">#14121f</item>
         <item name="android:navigationBarColor">#14121f</item>
     </style>
+    <!-- Nur fuer die Webseiten: bestimmt, ob sie "hell" oder "dunkel" gemeldet bekommen -->
+    <style name="WebDark" parent="android:Theme.Material.NoActionBar" />
+    <style name="WebLight" parent="android:Theme.Material.Light.NoActionBar" />
     <style name="RaphtorDialog" parent="android:Theme.Material.Dialog.Alert">
         <item name="android:windowBackground">@drawable/dialog_bg</item>
         <item name="android:colorBackground">#1B1830</item>

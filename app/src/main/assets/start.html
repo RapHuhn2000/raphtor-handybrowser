@@ -122,6 +122,83 @@
     document.getElementById('dlg').showModal(); document.getElementById('dn').focus();
   };
 
+  // Lange druecken: ziehen zum Verschieben; die anderen Kacheln ruecken dabei mit. Loslassen ohne Bewegen oeffnet das Kachel-Menue
+  var EASE = 'cubic-bezier(.2,.8,.2,1)';
+  function sortTile(a, item) {
+    var timer = 0, drag = false, moved = false, touched = false, sx = 0, sy = 0, ox = 0, oy = 0, lx = 0, ly = 0, block = false, last = null;
+    function open() { tileMenu(dial.indexOf(item)); }
+    function follow() { a.style.transform = 'translate(' + (lx - sx - (a.offsetLeft - ox)) + 'px,' + (ly - sy - (a.offsetTop - oy)) + 'px) scale(1.1)'; }
+    // An die neue Stelle setzen und alle anderen von ihrer alten Position dorthin gleiten lassen
+    function place(target) {
+      var g = a.parentNode, tiles = Array.prototype.filter.call(g.children, function (el) { return el !== a; });
+      var before = tiles.map(function (el) { var r = el.getBoundingClientRect(); return [r.left, r.top]; });
+      var forward = a.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING;
+      g.insertBefore(a, forward ? target.nextSibling : target);
+      var shifted = tiles.filter(function (el, k) {
+        el.style.transition = 'none'; el.style.transform = '';
+        var r = el.getBoundingClientRect(), dx = before[k][0] - r.left, dy = before[k][1] - r.top;
+        if (dx || dy) el.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+        return dx || dy;
+      });
+      g.offsetWidth; // Startlage uebernehmen, bevor die Bewegung beginnt
+      shifted.forEach(function (el) { el.style.transition = 'transform .24s ' + EASE; el.style.transform = ''; });
+    }
+    // Kachel unter dem Finger, nach der Lage im Raster (unabhaengig von laufenden Bewegungen)
+    function under() {
+      var base = (a.offsetParent || document.body).getBoundingClientRect(), x = lx - base.left, y = ly - base.top;
+      return Array.prototype.filter.call(a.parentNode.children, function (el) {
+        return el !== a && !el.classList.contains('add') && x >= el.offsetLeft && x <= el.offsetLeft + el.offsetWidth && y >= el.offsetTop && y <= el.offsetTop + el.offsetHeight;
+      })[0] || null;
+    }
+    // Sanft in die Luecke gleiten, erst danach aufraeumen; gespeichert wird sofort
+    function settle() {
+      drag = false;
+      a.style.transition = 'transform .24s ' + EASE + ', opacity .24s, box-shadow .24s';
+      a.style.transform = ''; a.style.opacity = ''; a.style.boxShadow = '';
+      var g = a.parentNode;
+      var order = Array.prototype.filter.call(g.children, function (el) { return el.item; }).map(function (el) { return el.item; });
+      if (order.length === dial.length) { dial = order; save(dial); }
+      setTimeout(function () {
+        if (drag) return;
+        a.style.zIndex = '';
+        Array.prototype.forEach.call(g.children, function (el) { el.style.transition = ''; el.style.transform = ''; });
+      }, 260);
+    }
+    a.item = item;
+    a.draggable = false;
+    a.addEventListener('contextmenu', function (e) { e.preventDefault(); if (!touched) open(); });
+    a.addEventListener('touchstart', function (e) {
+      var t = e.touches[0]; touched = true; sx = lx = t.clientX; sy = ly = t.clientY; moved = false; block = false; last = null;
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        drag = true; block = true; ox = a.offsetLeft; oy = a.offsetTop;
+        a.style.transition = 'transform .16s ' + EASE + ', opacity .16s, box-shadow .16s';
+        a.style.zIndex = 10; a.style.opacity = '.92'; a.style.boxShadow = '0 12px 28px rgba(0,0,0,.45)'; a.style.transform = 'scale(1.1)';
+        if (navigator.vibrate) navigator.vibrate(15);
+      }, 350);
+    }, { passive: true });
+    a.addEventListener('touchmove', function (e) {
+      var t = e.touches[0]; lx = t.clientX; ly = t.clientY;
+      if (!drag) { if (Math.abs(lx - sx) > 10 || Math.abs(ly - sy) > 10) clearTimeout(timer); return; }
+      e.preventDefault();
+      if (Math.abs(lx - sx) > 8 || Math.abs(ly - sy) > 8) moved = true;
+      a.style.transition = 'none';
+      var target = under();
+      if (target && target !== last) { place(target); last = under(); }
+      else if (!target) last = null;
+      follow();
+    }, { passive: false });
+    a.addEventListener('touchend', function (e) {
+      clearTimeout(timer);
+      if (!drag) return;
+      e.preventDefault();
+      settle();
+      if (!moved) open();
+    });
+    a.addEventListener('touchcancel', function () { clearTimeout(timer); if (drag) settle(); });
+    a.addEventListener('click', function (e) { if (block) { e.preventDefault(); block = false; } });
+  }
+
   function render() {
     var g = document.getElementById('grid'); g.textContent = '';
     dial.forEach(function (t, i) {
@@ -144,7 +221,7 @@
         img.src = o.origin + '/favicon.ico';
       } catch (e) {}
       var n = document.createElement('div'); n.className = 'name'; n.textContent = t.title;
-      a.addEventListener('contextmenu', function (e) { e.preventDefault(); tileMenu(i); });
+      sortTile(a, t);
       a.append(ico, n); g.appendChild(a);
     });
     var add = document.createElement('div'); add.className = 'tile add';
