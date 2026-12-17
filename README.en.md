@@ -30,6 +30,8 @@ The counterpart to the Windows browser [Raphtor](https://github.com/RapHuhn2000/
 | 🔎 **Handy on the go** | Find in page, translate, pull to refresh, swipe from the edge for back and forward. |
 | 🔗 **Links** | Links from other apps open in Raphtor, a long press on links shows a menu to share or open. |
 | ⚙️ **Control** | Permissions per site, profiles, download guard, bookmarks and history with search. |
+| 🎨 **Designs** | Seven designs to choose from (Settings → Appearance), plus a little raptor and soft background animations, all can be switched off. |
+| 🐍 **Offline game** | No connection? Raptor Snake is waiting: tap to start, swipe to steer. |
 
 ## Install
 

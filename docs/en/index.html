@@ -44,9 +44,21 @@ h2{font-size:clamp(28px,4.5vw,40px);margin:0 0 10px;text-align:center;letter-spa
 .cta{text-align:center;padding:80px 24px}
 footer{text-align:center;color:#6f6f84;font-size:13.5px;padding:30px 24px 50px}
 @media(max-width:760px){.hero{grid-template-columns:1fr;text-align:center}.hero .btns{justify-content:center}.hero p.sub{margin:0 auto}nav div a:not(:last-child){display:none}}
+
+/* Weiche Lichtflecken, die langsam umherwandern (wie auf dem Projekt-Hub) */
+#blobs{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none}
+#blobs i{position:absolute;border-radius:50%;filter:blur(110px);will-change:transform}
+#blobs .b1{width:46vmax;height:46vmax;background:#7c5cff;opacity:.17;top:-22vmax;left:-12vmax;animation:bl1 22s ease-in-out infinite}
+#blobs .b2{width:38vmax;height:38vmax;background:#54d6ff;opacity:.09;right:-16vmax;top:18vh;animation:bl2 28s ease-in-out infinite}
+#blobs .b3{width:34vmax;height:34vmax;background:#5b6cff;opacity:.16;bottom:-18vmax;left:22vw;animation:bl3 32s ease-in-out infinite}
+@keyframes bl1{50%{transform:translate(14vmax,10vmax) scale(1.15)}}
+@keyframes bl2{50%{transform:translate(-12vmax,-8vmax) scale(.9)}}
+@keyframes bl3{50%{transform:translate(10vmax,-12vmax) scale(1.1)}}
+@media(prefers-reduced-motion:reduce){#blobs i{animation:none!important}}
 </style>
 </head>
 <body>
+<div id="blobs" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i></div>
 <div class="bg"></div>
 <nav><b><img src="../logo.png" alt="">Raphtor</b><div><a href="#f">Features</a><a href="#i">Install</a><a href="#fb">Feedback</a><a href="../">DE</a><a href="https://github.com/RapHuhn2000/raphtor-handybrowser">GitHub</a></div></nav>
 
@@ -76,6 +88,9 @@ footer{text-align:center;color:#6f6f84;font-size:13.5px;padding:30px 24px 50px}
     <div class="card"><div class="i">🔎</div><h3>Handy on the go</h3><p>Find in page, translate page, pull to refresh and swipe from the edge for back and forward.</p></div>
     <div class="card"><div class="i">🔗</div><h3>Share and open links</h3><p>Links from other apps open in Raphtor, and a long press on links shows a menu of its own.</p></div>
     <div class="card"><div class="i">⚙️</div><h3>You stay in control</h3><p>Permissions per site, profiles, a download guard, plus bookmarks and history with search.</p></div>
+    <div class="card"><div class="i">🎨</div><h3>Seven designs</h3><p>Fireplace, tea room, forest cabin and more, the start page changes colour too.</p></div>
+    <div class="card"><div class="i">🦖</div><h3>Raptor and animations</h3><p>A little raptor on the start page and soft lights in the background. All can be switched off.</p></div>
+    <div class="card"><div class="i">🐍</div><h3>Game when offline</h3><p>No connection? Raptor Snake is waiting: tap to start, swipe to steer.</p></div>
   </div>
 </section>
 

@@ -31,6 +31,8 @@ Das Gegenstück zum Windows-Browser [Raphtor](https://github.com/RapHuhn2000/rap
 | 🔎 **Praktisch unterwegs** | Suchen auf der Seite, Übersetzen, Ziehen zum Aktualisieren, Wischen vom Rand für zurück und vor. |
 | 🔗 **Links** | Links aus anderen Apps öffnen in Raphtor, langes Drücken auf Links zeigt ein Menü zum Teilen und Öffnen. |
 | ⚙️ **Kontrolle** | Berechtigungen pro Seite, Profile, Download-Wächter, Lesezeichen und Verlauf mit Suche. |
+| 🎨 **Designs** | Sieben Designs zur Auswahl (Einstellungen → Aussehen), dazu ein kleiner Raptor und weiche Hintergrund-Animationen, alles abschaltbar. |
+| 🐍 **Offline-Spiel** | Ohne Internet wartet Raptor-Snake: Tippen zum Start, Wischen zum Steuern. |
 
 ## Installieren
 
