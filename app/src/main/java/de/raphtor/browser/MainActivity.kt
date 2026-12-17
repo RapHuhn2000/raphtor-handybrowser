@@ -1153,7 +1153,10 @@ class MainActivity : Activity() {
             setColorSchemeColors(ACCENT); setProgressBackgroundColorSchemeColor(BAR)
             setOnRefreshListener { reloadTab(tab); postDelayed({ isRefreshing = false }, 4000) }
             // Auf der Fehlerseite wischt man im Minispiel nach unten: das darf kein Neuladen ausloesen
-            setOnChildScrollUpCallback { _, _ -> tab.web.title == ERR_TITLE }
+            // Nach dem Hochscrollen (Wisch bis ganz oben) darf der Schwung nicht als Zieh-Geste zaehlen: sonst laedt die Seite ploetzlich neu
+            var lastScrollAt = 0L
+            w.setOnScrollChangeListener { _, _, _, _, _ -> lastScrollAt = android.os.SystemClock.uptimeMillis() }
+            setOnChildScrollUpCallback { _, _ -> tab.web.title == ERR_TITLE || android.os.SystemClock.uptimeMillis() - lastScrollAt < 450 }
             isEnabled = (w.url ?: tab.url) != START
             addView(w, ViewGroup.LayoutParams(-1, -1))
         }
