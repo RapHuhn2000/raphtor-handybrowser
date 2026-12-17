@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="de">
+<head><meta name="color-scheme" content="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Seite nicht erreichbar</title>
+<style>
+  * { box-sizing: border-box; }
+  :root { --c1: #3b2a7a; --c2: #1a1530; --accent: #7c5cff; --light: #a18bff; }
+  html, body { margin: 0; min-height: 100%; font-family: "Segoe UI", system-ui, sans-serif; color: #f2f2f8; }
+  body { background: radial-gradient(1200px 700px at 50% -10%, var(--c1) 0%, var(--c2) 55%, #0d0d14 100%) fixed; display: flex; flex-direction: column; align-items: center; padding: 6vh 16px 24px; }
+  h2 { margin: 0 0 6px; font-weight: 600; }
+  #url { color: #b9b3d6; font-size: 14px; word-break: break-all; text-align: center; max-width: 640px; }
+  #why { color: #9a96b8; font-size: 13px; margin-top: 4px; text-align: center; }
+  #retry { display: inline-block; margin: 14px 0 18px; padding: 10px 22px; border-radius: 12px; background: var(--accent); color: #fff; text-decoration: none; font-size: 14px; }
+  #hint { color: #b9b3d6; font-size: 13px; margin-bottom: 8px; text-align: center; }
+  #bar { display: flex; gap: 22px; font-size: 14px; margin-bottom: 8px; color: #e1def2; }
+  #wrap { position: relative; width: min(92vw, 62vh, 480px); aspect-ratio: 1; }
+  canvas { width: 100%; height: 100%; display: block; border-radius: 14px; border: 1px solid rgba(255,255,255,.14); background: rgba(0,0,0,.28); touch-action: none; }
+  #msg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; padding: 18px; border-radius: 14px; background: rgba(8,6,14,.62); font-size: 17px; }
+  #msg small { color: #b9b3d6; font-size: 13px; }
+  #msg.hide { display: none; }
+</style>
+</head>
+<body>
+  <h2>Seite nicht erreichbar</h2>
+  <div id="url"></div>
+  <div id="why"></div>
+  <a id="retry" href="#">Erneut versuchen</a>
+  <div id="hint">Solange kein Internet da ist: Raptor-Snake – sammle Eier, werde länger.</div>
+  <div id="bar"><span>Eier: <b id="sc">0</b></span><span>Rekord: <b id="hi">0</b></span></div>
+  <div id="wrap"><canvas id="cv" width="480" height="480"></canvas>
+    <div id="msg"><div id="mt">Raptor-Snake</div><small id="ms">Leertaste oder Tippen zum Start · Pfeiltasten oder Wischen</small></div></div>
+<!--INIT-->
+<script>
+(function () {
+  var $ = function (i) { return document.getElementById(i); };
+  var P = new URLSearchParams(location.search), I = window.__INIT || {};
+  var U = I.u || P.get('u') || '', R = I.r || P.get('d') || '';
+  $('url').textContent = U; $('why').textContent = R; var okU = /^https?:/i.test(U); $('retry').href = okU ? U : '#';
+  if (!okU) $('retry').style.display = 'none';
+  function colors(c) {
+    var s = document.documentElement.style;
+    if (c.c1) s.setProperty('--c1', c.c1); if (c.c2) s.setProperty('--c2', c.c2); if (c.accent) s.setProperty('--accent', c.accent);
+    if (c.light) s.setProperty('--light', c.light);
+  }
+  if (I.c) colors(I.c);
+  else if (window.app) window.app.call('theme').then(function (t) { colors({ c1: t.bg[0], c2: t.bg[1], accent: t.accent, light: t.accent }); }).catch(function () {});
+
+  var TOUCH = 'ontouchstart' in window, TAP = TOUCH ? 'Tippen' : 'Leertaste oder Tippen';
+  if (TOUCH) $('ms').textContent = 'Tippen zum Start · Wischen zum Steuern';
+  var N = 20, S = 24, cv = $('cv'), g = cv.getContext('2d');
+  var snake, dir, queue, egg, gold, score, eaten, timer, state = 'ready', best = 0;
+  try { best = parseInt(localStorage.getItem('raphSnake') || '0', 10) || 0; } catch (e) { best = 0; }
+  $('hi').textContent = best;
+  var css = function (n, f) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim() || f; };
+
+  function reset() {
+    snake = [{ x: 9, y: 10 }, { x: 8, y: 10 }, { x: 7, y: 10 }]; dir = { x: 1, y: 0 }; queue = []; score = 0; eaten = 0; gold = false;
+    $('sc').textContent = 0; placeEgg(); draw();
+  }
+  function placeEgg() {
+    var free = [];
+    for (var x = 0; x < N; x++) for (var y = 0; y < N; y++) if (!snake.some(function (s) { return s.x === x && s.y === y; })) free.push({ x: x, y: y });
+    egg = free[Math.floor(Math.random() * free.length)]; gold = eaten > 0 && eaten % 5 === 0;
+  }
+  function speed() { return Math.max(70, 150 - score * 3); }
+  function schedule() { clearTimeout(timer); timer = setTimeout(tick, speed()); }
+  function start() { reset(); state = 'run'; $('msg').classList.add('hide'); schedule(); }
+  function over() {
+    state = 'over'; clearTimeout(timer);
+    var rec = score > best; if (rec) { best = score; try { localStorage.setItem('raphSnake', String(best)); } catch (e) { /* egal */ } $('hi').textContent = best; }
+    $('mt').textContent = rec && score > 0 ? 'Neuer Rekord: ' + score + ' Eier!' : 'Geschafft: ' + score + ' Eier';
+    $('ms').textContent = TAP + ' für eine neue Runde'; $('msg').classList.remove('hide');
+  }
+  function pause(on) {
+    if (state === 'run' && on) { state = 'pause'; clearTimeout(timer); $('mt').textContent = 'Pause'; $('ms').textContent = TAP + ' zum Weiterspielen'; $('msg').classList.remove('hide'); }
+    else if (state === 'pause' && !on) { state = 'run'; $('msg').classList.add('hide'); schedule(); }
+  }
+  function tick() {
+    if (state !== 'run') return;
+    if (queue.length) { var d = queue.shift(); if (d.x !== -dir.x || d.y !== -dir.y) dir = d; }
+    var h = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
+    var grow = h.x === egg.x && h.y === egg.y;
+    var body = grow ? snake : snake.slice(0, -1);
+    if (h.x < 0 || h.y < 0 || h.x >= N || h.y >= N || body.some(function (s) { return s.x === h.x && s.y === h.y; })) { draw(true); over(); return; }
+    snake.unshift(h);
+    if (grow) {
+      var pts = gold ? 3 : 1; score += pts; eaten++; $('sc').textContent = score;
+      for (var k = 1; k < pts; k++) snake.push({ x: snake[snake.length - 1].x, y: snake[snake.length - 1].y });
+      placeEgg();
+    } else snake.pop();
+    draw(); schedule();
+  }
+  function steer(x, y) {
+    if (state === 'ready' || state === 'over') { start(); }
+    else if (state === 'pause') { pause(false); }
+    var last = queue.length ? queue[queue.length - 1] : dir;
+    if ((x !== -last.x || y !== -last.y) && (x !== last.x || y !== last.y) && queue.length < 2) queue.push({ x: x, y: y });
+  }
+  function action() { if (state === 'run') pause(true); else if (state === 'pause') pause(false); else start(); }
+
+  function rr(x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+  function draw(dead) {
+    var acc = css('--accent', '#7c5cff'), light = css('--light', '#a18bff');
+    g.clearRect(0, 0, 480, 480);
+    g.fillStyle = 'rgba(255,255,255,.035)';
+    for (var x = 0; x < N; x++) for (var y = 0; y < N; y++) if ((x + y) % 2 === 0) g.fillRect(x * S, y * S, S, S);
+    // Ei
+    var ex = egg.x * S + S / 2, ey = egg.y * S + S / 2;
+    g.fillStyle = gold ? '#ffd24a' : '#f6ebd9'; g.beginPath(); g.ellipse(ex, ey, 8, 10, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = gold ? '#d9a21f' : '#d9c4a2'; [[-3, -2], [3, 2], [-1, 5], [2, -5]].forEach(function (p) { g.beginPath(); g.arc(ex + p[0], ey + p[1], 1.4, 0, Math.PI * 2); g.fill(); });
+    // Koerper (vom Schwanz zum Kopf)
+    for (var i = snake.length - 1; i >= 1; i--) {
+      var s = snake[i], k = 1 - i / snake.length, pad = 2 + (1 - k) * 2;
+      g.globalAlpha = .55 + k * .45; g.fillStyle = acc; rr(s.x * S + pad, s.y * S + pad, S - pad * 2, S - pad * 2, 6); g.fill();
+    }
+    g.globalAlpha = 1;
+    // Kopf mit Auge und kleinem Stachelkamm
+    var hd = snake[0], cx = hd.x * S + S / 2, cy = hd.y * S + S / 2, ang = Math.atan2(dir.y, dir.x);
+    g.save(); g.translate(cx, cy); g.rotate(ang);
+    g.fillStyle = dead ? '#9a8a86' : light; rr(-S / 2 + 1, -S / 2 + 1, S - 2, S - 2, 7); g.fill();
+    g.fillStyle = '#c8553d'; [-6, 0, 6].forEach(function (o) { g.beginPath(); g.moveTo(-S / 2 + 2, o - 3); g.lineTo(-S / 2 - 4, o); g.lineTo(-S / 2 + 2, o + 3); g.closePath(); g.fill(); });
+    g.fillStyle = '#e9a23b'; g.beginPath(); g.arc(3, -5, 3.6, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#2a1a10'; g.beginPath(); g.ellipse(3.4, -5, 1, 3, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#2a1a10'; g.fillRect(S / 2 - 5, 3, 3, 2);
+    g.restore();
+  }
+
+  document.addEventListener('keydown', function (e) {
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    var k = e.key, m = { ArrowUp: [0, -1], w: [0, -1], W: [0, -1], ArrowDown: [0, 1], s: [0, 1], S: [0, 1], ArrowLeft: [-1, 0], a: [-1, 0], A: [-1, 0], ArrowRight: [1, 0], d: [1, 0], D: [1, 0] };
+    if (m[k]) { e.preventDefault(); steer(m[k][0], m[k][1]); }
+    else if (k === ' ' || k === 'Enter') { e.preventDefault(); action(); }
+    else if (k === 'p' || k === 'P') pause(state === 'run');
+  });
+  var tx = 0, ty = 0, tt = 0;
+  $('wrap').addEventListener('touchstart', function (e) { var t = e.touches[0]; tx = t.clientX; ty = t.clientY; tt = Date.now(); }, { passive: true });
+  $('wrap').addEventListener('touchend', function (e) {
+    var t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty;
+    if (Math.abs(dx) < 24 && Math.abs(dy) < 24) { if (Date.now() - tt < 400) action(); return; }
+    if (Math.abs(dx) > Math.abs(dy)) steer(dx > 0 ? 1 : -1, 0); else steer(0, dy > 0 ? 1 : -1);
+  }, { passive: true });
+  $('wrap').addEventListener('click', function (e) { if (e.pointerType !== 'touch' && e.detail > 0 && state !== 'run') action(); });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) pause(true); });
+  reset();
+})();
+</script>
+</body>
+</html>

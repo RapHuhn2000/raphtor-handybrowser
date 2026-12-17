@@ -44,12 +44,28 @@ import java.io.File
 import javax.crypto.Cipher
 
 private const val START = "file:///android_asset/start.html"
-private const val BG = 0xFF14121F.toInt()
-private const val BAR = 0xFF1B1830.toInt()
-private const val ACCENT = 0xFF7C5CFF.toInt()
-private const val TEXT = 0xFFF2F2F8.toInt()
-private const val SUB = 0xFFB9B3D6.toInt()
-private const val ACCENT_LIGHT = 0xFFA18BFF.toInt()
+// Designs (wie am PC): Farben fuer Hintergrund, Leisten, Akzent, Text und den Verlauf der Startseite
+private class Design(val id: String, val name: String, val bg: Int, val bar: Int, val accent: Int, val accentLight: Int, val text: Int, val sub: Int, val c1: String, val c2: String)
+private val DESIGNS = listOf(
+    Design("violet", "Raphtor Violett (bisher)", 0xFF14121F.toInt(), 0xFF1B1830.toInt(), 0xFF7C5CFF.toInt(), 0xFFA18BFF.toInt(), 0xFFF2F2F8.toInt(), 0xFFB9B3D6.toInt(), "#3b2a7a", "#1a1530"),
+    Design("kamin", "Kaminfeuer – Glut und Orange", 0xFF1E100C.toInt(), 0xFF2E1A14.toInt(), 0xFFFF9A3C.toInt(), 0xFFFFB870.toInt(), 0xFFFFEBD2.toInt(), 0xFFD2A98A.toInt(), "#7a3418", "#2a1410"),
+    Design("tee", "Teestube – Honig und Moosgrün", 0xFF1B1610.toInt(), 0xFF2A2218.toInt(), 0xFF8FBF7A.toInt(), 0xFFB2D6A0.toInt(), 0xFFF7EBCF.toInt(), 0xFFC8B88F.toInt(), "#4a5a2c", "#231c12"),
+    Design("sofa", "Weinrotes Sofa – Beere und Gold", 0xFF1F0C14.toInt(), 0xFF321520.toInt(), 0xFFF2B45A.toInt(), 0xFFF7CC88.toInt(), 0xFFFBE9DA.toInt(), 0xFFD4A5A8.toInt(), "#7a2a3e", "#240f18"),
+    Design("huette", "Waldhütte – Tannengrün und Lampenlicht", 0xFF101A15.toInt(), 0xFF1B2A22.toInt(), 0xFFF0A04B.toInt(), 0xFFF7BE80.toInt(), 0xFFF2EBD6.toInt(), 0xFFA9BDAA.toInt(), "#2c5a3c", "#0f1c15"),
+    Design("kupfer", "Kupferlampe – Terrakotta und Glanz", 0xFF1E120B.toInt(), 0xFF2B1B12.toInt(), 0xFFE9855A.toInt(), 0xFFF2A684.toInt(), 0xFFFCE8D6.toInt(), 0xFFCDA88E.toInt(), "#8a4a26", "#2a170e"),
+    Design("pflaume", "Pflaume und Honig – Abendstimmung", 0xFF17101E.toInt(), 0xFF261A2E.toInt(), 0xFFFFC857.toInt(), 0xFFFFD98A.toInt(), 0xFFF8E9D8.toInt(), 0xFFC7A9C9.toInt(), "#5a3a6e", "#1c1226"),
+)
+private var BG = DESIGNS[0].bg
+private var BAR = DESIGNS[0].bar
+private var ACCENT = DESIGNS[0].accent
+private var TEXT = DESIGNS[0].text
+private var SUB = DESIGNS[0].sub
+private var ACCENT_LIGHT = DESIGNS[0].accentLight
+private var DESIGN: Design = DESIGNS[0]
+private fun applyDesign(id: String?) {
+    val d = DESIGNS.firstOrNull { it.id == id } ?: DESIGNS[0]
+    DESIGN = d; BG = d.bg; BAR = d.bar; ACCENT = d.accent; TEXT = d.text; SUB = d.sub; ACCENT_LIGHT = d.accentLight
+}
 private const val PRIV_BG = 0xFF2A1445.toInt()
 private const val PRIV_LINE = 0xFFB98CFF.toInt()
 private const val PRIV_PROFILE = "RaphtorPrivat"
@@ -66,6 +82,7 @@ class Tab(val web: WebView, val private: Boolean = false) {
     var url: String = START
     var thumb: Bitmap? = null
     var pending: String? = null   // wiederhergestellter Tab: erst laden, wenn er angezeigt wird
+    var failed: String? = null    // Adresse, die nicht geladen werden konnte (Fehlerseite zeigt sie an)
     var saved: Bundle? = null    // entladener Tab: Zurueck-Verlauf bis zum naechsten Anzeigen
     var lastUsed = 0L
     var onVisible: (() -> Unit)? = null
@@ -121,6 +138,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         profile = globalPrefs().getString("profile", "Standard") ?: "Standard"
+        applyDesign(globalPrefs().getString("design", "violet")); topColor = BAR
+        window.statusBarColor = BG; window.navigationBarColor = BG; window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(BG))
         if (profile != "Standard" && Build.VERSION.SDK_INT >= 28) try { WebView.setDataDirectorySuffix(profile.replace(' ', '_')) } catch (e: Exception) { /* WebView schon benutzt */ }
         // Fehlersuche: nur wenn die Marker-Datei existiert (per adb anlegbar), sonst aus
         if (File(filesDir, "debug.flag").exists()) WebView.setWebContentsDebuggingEnabled(true)
@@ -1132,7 +1151,9 @@ class MainActivity : Activity() {
         // Pro Tab eine eigene Zieh-Huelle (eine gemeinsame merkt sich den ersten Webview und misst spaeter falsch)
         tab.holder = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
             setColorSchemeColors(ACCENT); setProgressBackgroundColorSchemeColor(BAR)
-            setOnRefreshListener { w.reload(); postDelayed({ isRefreshing = false }, 4000) }
+            setOnRefreshListener { reloadTab(tab); postDelayed({ isRefreshing = false }, 4000) }
+            // Auf der Fehlerseite wischt man im Minispiel nach unten: das darf kein Neuladen ausloesen
+            setOnChildScrollUpCallback { _, _ -> tab.web.title == ERR_TITLE }
             isEnabled = (w.url ?: tab.url) != START
             addView(w, ViewGroup.LayoutParams(-1, -1))
         }
@@ -1189,6 +1210,9 @@ class MainActivity : Activity() {
                 if (tab.lens && url.contains("vsrid=")) { tab.lens = false; view.clearHistory() }
                 if (!tab.private && !tab.lens && view.title != ERR_TITLE) addHistory(view.title ?: tab.title, url)
                 tab.holder?.isRefreshing = false
+                // Startseite im gewaehlten Design faerben (Hintergrund-Verlauf, Akzent, Dialoge)
+                if (url == START) view.evaluateJavascript("(function(){var r=document.documentElement.style;r.setProperty('--c1','${DESIGN.c1}');r.setProperty('--c2','${DESIGN.c2}');r.setProperty('--accent','#%06X');r.setProperty('--panel','#%06X');})()".format(ACCENT and 0xFFFFFF, BAR and 0xFFFFFF), null)
+                if (url == START) view.evaluateJavascript(logoJs(), null)
                 if (pwSuggest() && !tab.private) view.evaluateJavascript(PW_JS, null) // Rueckfall, falls das Start-Skript nicht unterstuetzt wird
                 if (tab === current) { updateAddress(tab); progress.visibility = View.INVISIBLE }
             }
@@ -2209,7 +2233,53 @@ class MainActivity : Activity() {
     }
 
     // ---------- Dialoge ----------
-    private fun darkDialog() = AlertDialog.Builder(this, R.style.RaphtorDialog)
+    // Dialoge nehmen die Farben des gewaehlten Designs (Hintergrund und Knoepfe)
+    private fun darkDialog(): AlertDialog.Builder = object : AlertDialog.Builder(this, R.style.RaphtorDialog) {
+        override fun show(): AlertDialog {
+            val d = create()
+            d.window?.setBackgroundDrawable(flat(BAR, 20).also { it.setStroke(dp(1), 0x33FFFFFF) })
+            d.show()
+            listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { d.getButton(it)?.setTextColor(ACCENT_LIGHT) }
+            return d
+        }
+    }
+
+    // ---------- Logo der Startseite: Klick oeffnet eine Adresse (Standard: Homepage, aenderbar und abschaltbar) ----------
+    private val LOGO_DEFAULT = "https://hub.raphuhn2000.de/"
+    private fun isHttp(u: String) = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(u) && u.length <= 300
+    private fun logoOn() = globalPrefs().getBoolean("logolink", true)
+    private fun logoSaved(): String = globalPrefs().getString("logourl", "")?.takeIf { isHttp(it) } ?: LOGO_DEFAULT
+    private fun logoJs() = "window.setLogo&&setLogo(" + org.json.JSONObject.quote(if (logoOn()) logoSaved() else "") + ")"
+    private fun refreshLogo() { tabs.filter { it.web.url == START }.forEach { it.web.evaluateJavascript(logoJs(), null) } }
+
+    private fun editLogoUrl() {
+        val f = field("https://…", value = logoSaved())
+        darkDialog().setTitle("Adresse des Logos").setView(form(f))
+            .setPositiveButton("OK") { _, _ ->
+                val t = f.text.toString().trim()
+                if (t.isEmpty()) globalPrefs().edit().remove("logourl").apply()
+                else if (isHttp(t)) globalPrefs().edit().putString("logourl", t).apply()
+                else toast("Die Adresse muss mit http:// oder https:// beginnen")
+                refreshLogo()
+            }
+            .setNeutralButton("Standard") { _, _ -> globalPrefs().edit().remove("logourl").apply(); refreshLogo() }
+            .setNegativeButton("Abbrechen", null).show()
+    }
+
+    private fun chooseDesign() {
+        val cur = DESIGN.id
+        var sel = DESIGNS.indexOfFirst { it.id == cur }.coerceAtLeast(0)
+        darkDialog().setTitle("Design")
+            .setSingleChoiceItems(DESIGNS.map { it.name }.toTypedArray(), sel) { _, i -> sel = i }
+            .setPositiveButton("OK") { _, _ ->
+                if (DESIGNS[sel].id != cur) {
+                    globalPrefs().edit().putString("design", DESIGNS[sel].id).commit()
+                    saveTabs(true)
+                    recreate() // baut die Oberflaeche mit den neuen Farben neu auf; die Tabs kommen aus der gespeicherten Liste zurueck
+                }
+            }
+            .setNegativeButton("Abbrechen", null).show()
+    }
 
     private fun showMenu() {
         var pop: android.widget.PopupWindow? = null
@@ -2229,7 +2299,7 @@ class MainActivity : Activity() {
         val icons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         icons.addView(symbol("\u2192", "Vorw\u00e4rts") { navigate(1) })
         icons.addView(symbol(if (isBookmarked()) "\u2605" else "\u2606", "Merken") { toggleBookmark() })
-        icons.addView(symbol("\u21BB", "Neu laden") { current?.web?.reload() })
+        icons.addView(symbol("\u21BB", "Neu laden") { reloadTab(current) })
         icons.addView(symbol("\u2197", "Teilen") {
             current?.web?.url?.let { u -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, u), "Teilen")) }
         })
@@ -2336,7 +2406,24 @@ class MainActivity : Activity() {
     }
 
     // ---------- Fehlerseite statt leerer Seite ----------
+    // Neu laden: auf der Fehlerseite die urspruengliche Adresse noch einmal versuchen (die Fehlerseite selbst neu zu laden bliebe leer)
+    private fun reloadTab(t: Tab?) {
+        t ?: return
+        val f = t.failed
+        if (f != null && (t.web.title == ERR_TITLE || t.web.url?.startsWith("data:") == true)) t.web.loadUrl(f) else t.web.reload()
+    }
+
     private fun showErrorPage(view: WebView, url: String, reason: String) {
+        tabs.firstOrNull { it.web === view }?.failed = url
+        // Fehlerseite mit Minispiel (Raptor-Snake) aus den Assets, in den Farben des gewaehlten Designs; ohne Asset die einfache Seite
+        try {
+            fun hex(c: Int) = String.format("#%06X", c and 0xFFFFFF)
+            val cols = org.json.JSONObject().put("c1", DESIGN.c1).put("c2", DESIGN.c2).put("accent", hex(ACCENT)).put("light", hex(ACCENT_LIGHT))
+            val init = "<script>window.__INIT=" + org.json.JSONObject().put("u", url).put("r", reason).put("c", cols).toString() + ";</script>"
+            val page = assets.open("offline.html").bufferedReader().use { it.readText() }.replace("<!--INIT-->", init)
+            view.loadDataWithBaseURL(url, page, "text/html", "utf-8", url)
+            return
+        } catch (e: Exception) { /* Rueckfall unten */ }
         val u = android.text.TextUtils.htmlEncode(url); val r = android.text.TextUtils.htmlEncode(reason)
         val html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>$ERR_TITLE</title></head>" +
             "<body style='background:#14121f;color:#f2f2f8;font-family:sans-serif;padding:28px'>" +
@@ -3151,6 +3238,10 @@ else{sessionStorage.setItem(k,"1");f.submit();}
             prefs().edit().putBoolean("sponsor", !prefs().getBoolean("sponsor", true)).apply()
         },
 
+        "Aussehen" to HEADER,
+        "Design: " + DESIGN.name to { chooseDesign() },
+        "Klick auf das Logo öffnet Homepage: " + (if (logoOn()) "an" else "aus") to { globalPrefs().edit().putBoolean("logolink", !logoOn()).apply(); refreshLogo() },
+        "Adresse des Logos: " + logoSaved().removePrefix("https://").removePrefix("http://") to { editLogoUrl() },
         "Datenschutz" to HEADER,
         "Cookie-Banner automatisch ablehnen: " + (if (prefs().getBoolean("cookiebanner", true)) "an" else "aus") + " (gilt für neu geöffnete Tabs)" to {
             prefs().edit().putBoolean("cookiebanner", !prefs().getBoolean("cookiebanner", true)).apply()

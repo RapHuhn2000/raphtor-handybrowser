@@ -26,22 +26,43 @@
   .name { max-width: 84px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e1def2; }
   .add { cursor: pointer; background: transparent; border-style: dashed; }
   .add .ico { background: rgba(255,255,255,.08); font-size: 28px; font-weight: 300; }
-  dialog { border: 1px solid rgba(255,255,255,.15); border-radius: 16px; background: #1b1830; color: #fff; padding: 22px; width: min(360px, 88vw); }
+  dialog { border: 1px solid rgba(255,255,255,.15); border-radius: 16px; background: var(--panel, #1b1830); color: #fff; padding: 22px; width: min(360px, 88vw); }
   dialog::backdrop { background: rgba(0,0,0,.55); }
   dialog label { display: block; margin: 10px 0 4px; font-size: 12px; color: #b9b3d6; }
   dialog input { width: 100%; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,.15); background: rgba(255,255,255,.07); color: #fff; font-size: 14px; outline: 0; }
   dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
   dialog button { height: 36px; padding: 0 16px; border: 0; border-radius: 10px; background: rgba(255,255,255,.1); color: #fff; font-size: 13px; cursor: pointer; }
-  dialog button.primary { background: #7c5cff; }
+  dialog button.primary { background: var(--accent); }
   @keyframes rein { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
   #clock, #date { animation: rein .3s ease-out both; }
   form { animation: rein .3s ease-out .04s both; }
   #grid { animation: rein .32s ease-out .08s both; }
   .tile:active { transform: scale(.93); background: rgba(255,255,255,.14); }
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+  /* Logo: Punk-Raptor, atmet leicht, blinzelt, der Stachelkamm wippt */
+  #logo { display: block; margin: 0 auto 6px; overflow: visible; transition: transform .15s; -webkit-tap-highlight-color: transparent; }
+  #logo[role="link"] { cursor: pointer; } #logo[role="link"]:active { transform: scale(.93); }
+  #logo .lg-ring { fill: color-mix(in srgb, var(--accent) 38%, #1e1b18); }
+  #logo .lg-s { fill: color-mix(in srgb, var(--accent) 82%, #c8553d); transform-box: fill-box; transform-origin: 50% 100%; }
+  #logo .lg-head { fill: #f6ebd9; }
+  #logo .lg-mouth, #logo .lg-brow { fill: none; stroke: #5b3a29; stroke-width: 3; stroke-linecap: round; }
+  #logo .lg-brow { stroke-width: 3.5; }
+  #logo .lg-eye circle { fill: color-mix(in srgb, var(--accent) 55%, #f2c14e); } #logo .lg-eye ellipse { fill: #5b3a29; }
+  #logo .lg-eye, #logo .lg-brow { transform-box: fill-box; transform-origin: center; }
+  @keyframes lgbob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2.5px); } }
+  @keyframes lgblink { 0%, 90%, 100% { transform: scaleY(1); } 94% { transform: scaleY(.08); } }
+  @keyframes lgsway { 0%, 100% { transform: rotate(-2.5deg); } 50% { transform: rotate(3deg); } }
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-anim="off"]) #logo .lg-bob { animation: lgbob 4.2s ease-in-out infinite; }
+    :root:not([data-anim="off"]) #logo .lg-eye { animation: lgblink 6s infinite; }
+    :root:not([data-anim="off"]) #logo .lg-s { animation: lgsway 3.4s ease-in-out infinite; }
+    :root:not([data-anim="off"]) #logo .s2 { animation-delay: -.7s; } :root:not([data-anim="off"]) #logo .s3 { animation-delay: -1.4s; } :root:not([data-anim="off"]) #logo .s4 { animation-delay: -2.1s; }
+  }
 </style>
 </head>
 <body>
+  <svg id="logo" viewBox="0 0 130 130" width="92" height="92" aria-hidden="true"><circle class="lg-ring" cx="65" cy="65" r="62"/><g transform="translate(11.7 26.5) scale(.82)"><g class="lg-bob"><polygon class="lg-s s1" points="26,46 24,18 38,40"/><polygon class="lg-s s2" points="36,40 40,10 50,38"/><polygon class="lg-s s3" points="48,38 58,8 62,40"/><polygon class="lg-s s4" points="60,40 74,16 72,46"/><path class="lg-head" d="M16 58 C18 44 32 36 50 38 L88 46 C100 48 112 52 114 58 C114 64 110 68 104 70 L64 78 C58 86 44 90 32 86 C20 82 14 70 16 58 Z"/><path class="lg-mouth" d="M113 61 C96 64 78 66 62 68 C57 68.5 54 66 52 62"/><g class="lg-eye"><circle cx="50" cy="52" r="10"/><ellipse cx="50" cy="52" rx="2.8" ry="8.5"/></g><path class="lg-brow" d="M38 44 Q50 35 63 44"/></g></g></svg>
   <div id="clock"></div>
   <div id="date"></div>
   <form id="f">
@@ -258,6 +279,13 @@
     var r = document.documentElement.style; r.setProperty('--c1', t.bg[0]); r.setProperty('--c2', t.bg[1]); r.setProperty('--accent', t.accent);
   }).catch(function () {});
 })();
+</script>
+<script>
+  // Die App setzt die Adresse (oder leer = abgeschaltet), sobald die Seite geladen ist
+  window.setLogo = function (u) {
+    var lg = document.getElementById('logo'); if (!lg) return;
+    if (u) { lg.setAttribute('role', 'link'); lg.onclick = function () { location.href = u; }; } else { lg.removeAttribute('role'); lg.onclick = null; }
+  };
 </script>
 </body>
 </html>
