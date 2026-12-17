@@ -2249,7 +2249,8 @@ class MainActivity : Activity() {
     private fun isHttp(u: String) = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(u) && u.length <= 300
     private fun logoOn() = globalPrefs().getBoolean("logolink", true)
     private fun logoSaved(): String = globalPrefs().getString("logourl", "")?.takeIf { isHttp(it) } ?: LOGO_DEFAULT
-    private fun logoJs() = "window.setLogo&&setLogo(" + org.json.JSONObject.quote(if (logoOn()) logoSaved() else "") + ")"
+    private fun logoShown() = globalPrefs().getBoolean("logoshow", true)
+    private fun logoJs() = "window.setLogo&&setLogo(" + org.json.JSONObject.quote(if (logoOn()) logoSaved() else "") + "," + logoShown() + ")"
     private fun refreshLogo() { tabs.filter { it.web.url == START }.forEach { it.web.evaluateJavascript(logoJs(), null) } }
 
     private fun editLogoUrl() {
@@ -3240,6 +3241,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
 
         "Aussehen" to HEADER,
         "Design: " + DESIGN.name to { chooseDesign() },
+        "Raptor-Logo auf der Startseite: " + (if (logoShown()) "an" else "aus") to { globalPrefs().edit().putBoolean("logoshow", !logoShown()).apply(); refreshLogo() },
         "Klick auf das Logo öffnet Homepage: " + (if (logoOn()) "an" else "aus") to { globalPrefs().edit().putBoolean("logolink", !logoOn()).apply(); refreshLogo() },
         "Adresse des Logos: " + logoSaved().removePrefix("https://").removePrefix("http://") to { editLogoUrl() },
         "Datenschutz" to HEADER,

@@ -282,8 +282,8 @@
 </script>
 <script>
   // Die App setzt die Adresse (oder leer = abgeschaltet), sobald die Seite geladen ist
-  window.setLogo = function (u) {
-    var lg = document.getElementById('logo'); if (!lg) return;
+  window.setLogo = function (u, show) {
+    var lg = document.getElementById('logo'); if (!lg) return; lg.style.display = show === false ? 'none' : '';
     if (u) { lg.setAttribute('role', 'link'); lg.onclick = function () { location.href = u; }; } else { lg.removeAttribute('role'); lg.onclick = null; }
   };
 </script>
