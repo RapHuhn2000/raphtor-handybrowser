@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="de">
+<head><meta name="color-scheme" content="dark">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Einstellungen</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; min-height: 100%; font-family: system-ui, sans-serif; color: #f2f2f8; }
+  :root { --c1: #3b2a7a; --c2: #1a1530; --accent: #7c5cff; --panel: #1b1830; --sub: #b9b3d6; }
+  body { background: radial-gradient(1200px 700px at 50% -10%, var(--c1) 0%, var(--c2) 45%, #0d0d14 100%) fixed; padding: 0 0 48px; }
+  .wrap { max-width: 640px; margin: 0 auto; padding: 0 14px; }
+  header { padding: 26px 4px 6px; }
+  h1 { margin: 0; font-size: 30px; font-weight: 600; letter-spacing: .2px; }
+  .lead { margin: 4px 0 0; color: var(--sub); font-size: 14px; }
+  h2 { margin: 26px 6px 8px; font-size: 12px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: var(--accent); filter: brightness(1.35); }
+  .card { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.08); border-radius: 18px; overflow: hidden; backdrop-filter: blur(8px); }
+  .row { display: flex; align-items: center; gap: 12px; padding: 14px 16px; min-height: 56px; }
+  .row + .row, .card > div + div { border-top: 1px solid rgba(255,255,255,.07); }
+  .row.tap { cursor: pointer; }
+  .row.tap:active { background: rgba(255,255,255,.08); }
+  .txt { flex: 1; min-width: 0; }
+  .t { font-size: 15.5px; }
+  .d { margin-top: 2px; font-size: 12.5px; color: var(--sub); line-height: 1.35; }
+  .chev { color: var(--sub); font-size: 20px; line-height: 1; }
+  .val { color: var(--sub); font-size: 13px; text-align: right; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sw { position: relative; flex: none; width: 50px; height: 30px; border-radius: 15px; background: rgba(255,255,255,.16); transition: background .2s; }
+  .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: transform .2s; box-shadow: 0 1px 4px rgba(0,0,0,.4); }
+  .on .sw { background: var(--accent); }
+  .on .sw::after { transform: translateX(20px); }
+  .seg { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 14px; }
+  .seg button { flex: 1 1 auto; min-height: 38px; padding: 8px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,.12); background: rgba(255,255,255,.06); color: #f2f2f8; font-size: 13.5px; }
+  .seg button.sel { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
+  .seg button:active { transform: scale(.97); }
+  .head { padding: 14px 16px 10px; }
+  .designs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 0 16px 16px; }
+  .des { display: flex; flex-direction: column; position: relative; border-radius: 14px; border: 2px solid transparent; padding: 0; overflow: hidden; background: #0d0d14; color: #fff; text-align: left; font: inherit; }
+  .des .sw2 { height: 62px; flex: none; }
+  .des .nm { padding: 8px 10px 9px; font-size: 13px; font-weight: 600; line-height: 1.2; }
+  .des .nm small { display: block; margin-top: 2px; font-weight: 400; font-size: 11.5px; color: #c9c4dc; }
+  .des .dot { position: absolute; right: 8px; top: 8px; width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255,255,255,.85); }
+  .des.sel { border-color: #fff; }
+  .des.sel::after { content: "\2713"; position: absolute; left: 8px; top: 6px; width: 22px; height: 22px; border-radius: 50%; background: #fff; color: #111; font-size: 14px; font-weight: 700; display: grid; place-items: center; }
+  .des:active { transform: scale(.97); }
+  .field { display: flex; gap: 8px; padding: 0 16px 14px; }
+  .field input { flex: 1; min-width: 0; height: 42px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.07); color: #fff; font-size: 14px; outline: 0; }
+  .field input:focus { border-color: var(--accent); }
+  .field button { height: 42px; padding: 0 16px; border: 0; border-radius: 12px; background: var(--accent); color: #fff; font-size: 14px; font-weight: 600; }
+  .gap { height: 10px; }
+  .foot { margin: 30px 8px 0; text-align: center; color: var(--sub); font-size: 12.5px; line-height: 1.6; }
+  .foot b { color: #fff; font-weight: 600; }
+  @keyframes rein { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  header, section { animation: rein .32s ease-out both; }
+  section:nth-of-type(2) { animation-delay: .04s; } section:nth-of-type(3) { animation-delay: .08s; } section:nth-of-type(n+4) { animation-delay: .12s; }
+  @media (prefers-reduced-motion: reduce) { header, section { animation: none; } .sw, .sw::after { transition: none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><h1>Einstellungen</h1><p class="lead">Alles, was Raphtor kann, an einem Ort.</p></header>
+  <div id="root"></div>
+  <div class="foot" id="foot"></div>
+</div>
+<script>
+var S = null;
+function send(o) { try { RaphtorSettings.postMessage(JSON.stringify(o)); } catch (e) {} }
+function set(k, v) { send({ k: k, v: v }); if (S) { S[k] = v; render(); } }
+function act(a) { send({ a: a }); }
+function el(tag, cls, html) { var n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; }
+function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+function toggle(key, title, desc) {
+  var r = el('div', 'row tap' + (S[key] ? ' on' : ''), '<div class="txt"><div class="t">' + esc(title) + '</div>' + (desc ? '<div class="d">' + esc(desc) + '</div>' : '') + '</div><div class="sw"></div>');
+  r.onclick = function () { set(key, !S[key]); };
+  return r;
+}
+function link(title, desc, value, a) {
+  var r = el('div', 'row tap', '<div class="txt"><div class="t">' + esc(title) + '</div>' + (desc ? '<div class="d">' + esc(desc) + '</div>' : '') + '</div>' + (value ? '<div class="val">' + esc(value) + '</div>' : '') + '<div class="chev">\u203A</div>');
+  r.onclick = function () { act(a); };
+  return r;
+}
+function choice(key, title, opts) {
+  var box = el('div', null);
+  box.appendChild(el('div', 'head', '<div class="t">' + esc(title) + '</div>'));
+  var seg = el('div', 'seg');
+  opts.forEach(function (o) {
+    var b = el('button', S[key] === o[0] ? 'sel' : '', esc(o[1])); b.type = 'button';
+    b.onclick = function () { set(key, o[0]); };
+    seg.appendChild(b);
+  });
+  box.appendChild(seg);
+  return box;
+}
+function card() { var c = el('div', 'card'); for (var i = 0; i < arguments.length; i++) if (arguments[i]) c.appendChild(arguments[i]); return c; }
+function section(title) { var s = el('section'); s.appendChild(el('h2', null, esc(title))); for (var i = 1; i < arguments.length; i++) s.appendChild(arguments[i]); return s; }
+
+function designPicker() {
+  var box = el('div', null);
+  box.appendChild(el('div', 'head', '<div class="t">Design</div><div class="d">Farben von Startseite, Leisten und Menüs. Beim Wechseln baut sich die Oberfläche neu auf, deine Tabs bleiben.</div>'));
+  var g = el('div', 'designs');
+  S.designs.forEach(function (d) {
+    var parts = d.name.split(' \u2013 ');
+    var b = el('button', 'des' + (d.id === S.design ? ' sel' : ''),
+      '<div class="sw2" style="background:radial-gradient(120px 80px at 30% 0%,' + d.c1 + ',' + d.c2 + ')"></div><span class="dot" style="background:' + d.accent + '"></span>' +
+      '<div class="nm">' + esc(parts[0].replace(' (bisher)', '')) + (parts[1] ? '<small>' + esc(parts[1]) + '</small>' : '') + '</div>');
+    b.type = 'button';
+    b.onclick = function () { if (d.id !== S.design) set('design', d.id); };
+    g.appendChild(b);
+  });
+  box.appendChild(g);
+  return box;
+}
+
+function logoAddress() {
+  var box = el('div', null);
+  box.appendChild(el('div', 'head', '<div class="t">Adresse des Logos</div><div class="d">Dorthin führt ein Klick auf den Raptor. Leer lassen für die Standardadresse.</div>'));
+  var f = el('div', 'field');
+  var i = document.createElement('input'); i.type = 'url'; i.value = S.logourl || ''; i.placeholder = 'https://\u2026'; i.autocapitalize = 'off'; i.spellcheck = false; i.id = 'logourl';
+  var ok = el('button', null, 'Speichern'); ok.type = 'button'; ok.onclick = function () { send({ k: 'logourl', v: i.value.trim() }); };
+  f.appendChild(i); f.appendChild(ok);
+  box.appendChild(f);
+  return box;
+}
+
+function render() {
+  if (!S) return;
+  var keep = document.activeElement && document.activeElement.id === 'logourl' ? document.activeElement.value : null;
+  var root = document.getElementById('root'); var y = window.scrollY;
+  root.innerHTML = '';
+  root.appendChild(section('Aussehen',
+    card(designPicker()),
+    el('div', 'gap'),
+    card(
+      toggle('anim', 'Kleine Animationen', 'Weiche Lichtflecken und das Blinzeln des Raptors auf der Startseite'),
+      toggle('logoshow', 'Raptor-Logo auf der Startseite'),
+      toggle('logolink', 'Klick auf das Logo öffnet die Homepage'),
+      S.logolink ? logoAddress() : null)));
+  root.appendChild(section('Werbeblocker',
+    card(
+      toggle('adblock', 'Werbeblocker', S.blocked + ' Anfragen gesperrt \u00b7 gilt für neu geladene Seiten'),
+      toggle('sponsor', 'Gesponserte YouTube-Abschnitte überspringen', 'Daten: sponsor.ajay.app'))));
+  root.appendChild(section('Datenschutz',
+    card(
+      toggle('cookiebanner', 'Cookie-Banner automatisch ablehnen', 'Gilt für neu geöffnete Tabs'),
+      toggle('striptrack', 'Tracking-Parameter aus Links entfernen'),
+      toggle('searchsuggest', 'Suchvorschläge'),
+      link('Seiten-Berechtigungen', 'Kamera, Mikrofon, Standort pro Seite', '', 'perms'),
+      toggle('privlock', 'Private Tabs mit Fingerabdruck sperren'))));
+  root.appendChild(section('Tabs',
+    card(
+      choice('startmode', 'Beim Start von Raphtor', [[0, 'Startseite'], [2, 'Tabs merken, Startseite zeigen'], [1, 'Letzte Tabs']]),
+      choice('tabview', 'Anzeige der offenen Tabs', [['liste', 'Liste'], ['karten', 'Karten'], ['raster', 'Raster']]))));
+  root.appendChild(section('Passwörter',
+    card(
+      toggle('pwsuggest', 'Tresor-Vorschläge auf Webseiten', 'Auswahl unter Anmeldefeldern und Speichern-Angebot'),
+      choice('vaultlock', 'Tresor automatisch sperren', [[0, 'Sofort'], [1, '1 Min.'], [5, '5 Min.'], [15, '15 Min.'], [-1, 'Nie']]),
+      toggle('bio', 'Tresor mit Fingerabdruck öffnen'),
+      link('Seiten ohne Speichern-Angebot zurücksetzen', '', S.never + ' Seiten', 'neverreset'))));
+  root.appendChild(section('Wiedergabe',
+    card(toggle('bgaudio', 'Audio im Hintergrund weiterspielen', 'Musik und Podcasts laufen bei gesperrtem Bildschirm weiter'))));
+  root.appendChild(section('PC und Profil',
+    card(
+      toggle('autosync', 'Automatischer PC-Abgleich im WLAN'),
+      link('Tresor vom PC importieren', 'Datei vault.bin auswählen', '', 'importvault'),
+      link('Profil', 'Getrennte Daten, zum Beispiel für Arbeit und Privat', S.profile, 'profiles'))));
+  root.appendChild(section('Updates',
+    card(link('Nach Updates suchen', 'Installierte Version ' + S.version, '', 'update'))));
+  document.getElementById('foot').innerHTML = 'Raphtor Handybrowser <b>' + esc(S.version) + '</b><br>RapHuhn2000';
+  window.scrollTo(0, y);
+  if (keep !== null) { var n = document.getElementById('logourl'); if (n) n.value = keep; }
+}
+window.init = function (s) { S = s; render(); };
+</script>
+</body>
+</html>

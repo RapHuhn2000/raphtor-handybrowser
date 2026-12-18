@@ -44,6 +44,7 @@ import java.io.File
 import javax.crypto.Cipher
 
 private const val START = "file:///android_asset/start.html"
+private const val SETTINGS = "file:///android_asset/settings.html"
 // Designs (wie am PC): Farben fuer Hintergrund, Leisten, Akzent, Text und den Verlauf der Startseite
 private class Design(val id: String, val name: String, val bg: Int, val bar: Int, val accent: Int, val accentLight: Int, val text: Int, val sub: Int, val c1: String, val c2: String)
 private val DESIGNS = listOf(
@@ -255,6 +256,7 @@ class MainActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && lockCover != null) updatePrivLock()
         if (hasFocus && customView != null) statusBar(false)
+        if (hasFocus) current?.web?.takeIf { it.url == SETTINGS }?.let { pushSettings(it) }
     }
 
     override fun onUserLeaveHint() {
@@ -447,7 +449,7 @@ class MainActivity : Activity() {
         } catch (e: Throwable) { done() }
     }
 
-    private fun tabTitle(t: Tab) = if (hidden(t)) "\uD83D\uDD76 Privater Tab" else (if (t.private) "\uD83D\uDD76 " else "") + (if (t.url == START) "Startseite" else t.title.ifBlank { t.url })
+    private fun tabTitle(t: Tab) = if (hidden(t)) "\uD83D\uDD76 Privater Tab" else (if (t.private) "\uD83D\uDD76 " else "") + (if (t.url == START) "Startseite" else if (t.url == SETTINGS) "Einstellungen" else t.title.ifBlank { t.url })
 
     private fun thumbView(t: Tab): ImageView = ImageView(this).apply {
         tag = t
@@ -467,6 +469,7 @@ class MainActivity : Activity() {
         private val letter = when {
             hidden(t) -> "\uD83D\uDD76"
             t.url == START -> "\u2302"
+            t.url == SETTINGS -> "\u2699"
             else -> (Uri.parse(t.url).host?.removePrefix("www.")?.firstOrNull() ?: '\u2022').uppercase()
         }
         private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
@@ -1136,6 +1139,10 @@ class MainActivity : Activity() {
                 androidx.webkit.WebViewCompat.addWebMessageListener(w, "RaphtorPw", setOf("*")) { _, message, origin, isMain, reply ->
                     onPwMessage(message.data, origin, isMain, reply)
                 }
+                // Nur die eigene Einstellungsseite darf hier etwas aendern (Adresse wird beim Eintreffen geprueft)
+                androidx.webkit.WebViewCompat.addWebMessageListener(w, "RaphtorSettings", setOf("*")) { view, message, _, isMain, _ ->
+                    onSettingsMessage(view, message.data, isMain)
+                }
                 if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
                     androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, PW_JS, setOf("*"))
             } catch (e: Exception) { /* ohne Vorschlaege weiterarbeiten */ }
@@ -1159,7 +1166,7 @@ class MainActivity : Activity() {
             var lastScrollAt = 0L
             w.setOnScrollChangeListener { _, _, _, _, _ -> lastScrollAt = android.os.SystemClock.uptimeMillis() }
             setOnChildScrollUpCallback { _, _ -> tab.web.title == ERR_TITLE || android.os.SystemClock.uptimeMillis() - lastScrollAt < 450 }
-            isEnabled = (w.url ?: tab.url) != START
+            isEnabled = (w.url ?: tab.url).let { it != START && it != SETTINGS }
             addView(w, ViewGroup.LayoutParams(-1, -1))
         }
         tab.url = url
@@ -1205,7 +1212,7 @@ class MainActivity : Activity() {
             override fun onPageCommitVisible(view: WebView, url: String) { tab.onVisible?.invoke(); tab.onVisible = null }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 tab.media.clear()
-                tab.holder?.isEnabled = url != START // auf der Startseite stoert Ziehen-zum-Neuladen beim Verschieben
+                tab.holder?.isEnabled = url != START && url != SETTINGS // auf der Startseite stoert Ziehen-zum-Neuladen beim Verschieben
                 applyDark(view, Uri.parse(url).host)
                 tab.url = url
                 if (tab === current) updateAddress(tab)
@@ -1218,6 +1225,10 @@ class MainActivity : Activity() {
                 // Startseite im gewaehlten Design faerben (Hintergrund-Verlauf, Akzent, Dialoge)
                 if (url == START) view.evaluateJavascript("(function(){var r=document.documentElement.style;r.setProperty('--c1','${DESIGN.c1}');r.setProperty('--c2','${DESIGN.c2}');r.setProperty('--accent','#%06X');r.setProperty('--panel','#%06X');})()".format(ACCENT and 0xFFFFFF, BAR and 0xFFFFFF), null)
                 if (url == START) view.evaluateJavascript(logoJs(), null)
+                if (url == SETTINGS) {
+                    view.evaluateJavascript("(function(){var r=document.documentElement.style;r.setProperty('--c1','${DESIGN.c1}');r.setProperty('--c2','${DESIGN.c2}');r.setProperty('--accent','#%06X');r.setProperty('--panel','#%06X');})()".format(ACCENT and 0xFFFFFF, BAR and 0xFFFFFF), null)
+                    pushSettings(view)
+                }
                 if (pwSuggest() && !tab.private) view.evaluateJavascript(PW_JS, null) // Rueckfall, falls das Start-Skript nicht unterstuetzt wird
                 if (tab === current) { updateAddress(tab); progress.visibility = View.INVISIBLE }
             }
@@ -1389,7 +1400,7 @@ class MainActivity : Activity() {
     private fun updateAddress(tab: Tab) {
         updateSecure(tab)
         if (address.hasFocus()) return
-        address.setText(if (tab.url == START || tab.url == "about:blank") "" else tab.url)
+        address.setText(if (tab.url == START || tab.url == SETTINGS || tab.url == "about:blank") "" else tab.url)
     }
 
     // ---------- Adresse / Google-Suche ----------
@@ -2347,7 +2358,7 @@ class MainActivity : Activity() {
         line()
         item("tresor", "\uD83D\uDD11  Passw\u00f6rter") { showVault() }
         line()
-        item("einstellungen", "Einstellungen") { showSettings() }
+        item("einstellungen", "Einstellungen") { openSettings() }
         item("alletabs", "Alle Tabs schlie\u00dfen", SUB) { tabs.toList().forEach { closeTab(it) } }
 
         val fixed = card.childCount // die Symbolleisten oben bleiben
@@ -3292,6 +3303,93 @@ else{sessionStorage.setItem(k,"1");f.submit();}
             .setSingleChoiceItems(START_MODES.map { it.second }.toTypedArray(), sel) { _, i -> sel = i }
             .setPositiveButton("OK") { _, _ -> prefs().edit().putInt("startmode", START_MODES[sel].first).apply() }
             .setNegativeButton("Abbrechen", null).show()
+    }
+
+    // ---------- Einstellungen als eigener Tab (assets/settings.html) ----------
+    private fun openSettings() {
+        val t = tabs.firstOrNull { !it.private && (it.web.url ?: it.url) == SETTINGS }
+        if (t != null) selectTab(t) else newTab(SETTINGS)
+    }
+
+    private fun settingsState(): String {
+        val o = org.json.JSONObject()
+        o.put("version", installedVersion()); o.put("profile", profile)
+        o.put("design", DESIGN.id)
+        o.put("designs", org.json.JSONArray().also { a -> DESIGNS.forEach { d ->
+            a.put(org.json.JSONObject().put("id", d.id).put("name", d.name).put("c1", d.c1).put("c2", d.c2).put("accent", "#%06X".format(d.accent and 0xFFFFFF)))
+        } })
+        o.put("anim", animOn()); o.put("logoshow", logoShown()); o.put("logolink", logoOn())
+        o.put("logourl", globalPrefs().getString("logourl", "") ?: "")
+        o.put("adblock", Blocker.enabled); o.put("blocked", Blocker.blockedCount)
+        o.put("sponsor", prefs().getBoolean("sponsor", true))
+        o.put("cookiebanner", prefs().getBoolean("cookiebanner", true))
+        o.put("striptrack", prefs().getBoolean("striptrack", true))
+        o.put("searchsuggest", suggestEnabled())
+        o.put("privlock", privLockOn())
+        o.put("startmode", startMode())
+        o.put("tabview", globalPrefs().getString("tabview", "raster"))
+        o.put("pwsuggest", pwSuggest())
+        o.put("vaultlock", lockMinutes())
+        o.put("bio", bioKey() != null)
+        o.put("never", neverList().size)
+        o.put("bgaudio", prefs().getBoolean("bgaudio", true))
+        o.put("autosync", prefs().getBoolean("autosync", true))
+        return o.toString()
+    }
+
+    private fun pushSettings(w: WebView) { w.evaluateJavascript("window.init&&init(" + settingsState() + ")", null) }
+
+    private fun onSettingsMessage(w: WebView, data: String?, isMain: Boolean) {
+        if (!isMain || data == null || w.url != SETTINGS) return
+        val m = try { org.json.JSONObject(data) } catch (e: Exception) { return }
+        val a = m.optString("a")
+        if (a.isNotEmpty()) {
+            when (a) {
+                "perms" -> showSitePerms()
+                "privlock" -> togglePrivLock()
+                "importvault" -> importVault()
+                "profiles" -> showProfiles()
+                "update" -> checkUpdate(true)
+                "neverreset" -> { prefs().edit().remove("neversave").apply(); toast("Zurückgesetzt"); pushSettings(w) }
+            }
+            return
+        }
+        val k = m.optString("k")
+        fun bool() = m.optBoolean("v")
+        when (k) {
+            "adblock" -> { Blocker.enabled = bool(); prefs().edit().putBoolean("adblock", Blocker.enabled).apply(); tabs.forEach { YtAds.set(it.web, Blocker.enabled) } }
+            "sponsor", "cookiebanner", "striptrack", "pwsuggest", "autosync" -> prefs().edit().putBoolean(k, bool()).apply()
+            "searchsuggest" -> prefs().edit().putBoolean("searchsuggest", bool()).apply()
+            "bgaudio" -> {
+                prefs().edit().putBoolean("bgaudio", bool()).apply()
+                if (bool() && Build.VERSION.SDK_INT >= 33) withAndroidPerm(listOf(android.Manifest.permission.POST_NOTIFICATIONS)) { }
+            }
+            "anim" -> { globalPrefs().edit().putBoolean("anim", bool()).apply(); refreshLogo() }
+            "logoshow" -> { globalPrefs().edit().putBoolean("logoshow", bool()).apply(); refreshLogo() }
+            "logolink" -> { globalPrefs().edit().putBoolean("logolink", bool()).apply(); refreshLogo() }
+            "logourl" -> {
+                val t = m.optString("v").trim()
+                if (t.isEmpty()) { globalPrefs().edit().remove("logourl").apply(); toast("Standardadresse gespeichert") }
+                else if (isHttp(t)) { globalPrefs().edit().putString("logourl", t).apply(); toast("Gespeichert") }
+                else toast("Die Adresse muss mit http:// oder https:// beginnen")
+                refreshLogo()
+            }
+            "startmode" -> prefs().edit().putInt("startmode", m.optInt("v", 1)).apply()
+            "tabview" -> m.optString("v").takeIf { it in listOf("liste", "karten", "raster") }?.let { globalPrefs().edit().putString("tabview", it).apply() }
+            "vaultlock" -> prefs().edit().putInt("vaultlock", m.optInt("v", 5)).apply()
+            "bio" -> bioToggle()
+            "privlock" -> togglePrivLock()
+            "design" -> {
+                val id = m.optString("v")
+                if (DESIGNS.any { it.id == id } && id != DESIGN.id) {
+                    globalPrefs().edit().putString("design", id).commit()
+                    saveTabs(true)
+                    recreate()
+                    return
+                }
+            }
+        }
+        pushSettings(w)
     }
 
     // Gruppen und Reihenfolge wie auf der Einstellungsseite am PC
