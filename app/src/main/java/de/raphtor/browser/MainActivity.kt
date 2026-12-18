@@ -179,6 +179,7 @@ class MainActivity : Activity() {
         stopMedia = null
         Downloads.onCheck = null
         try { unregisterReceiver(dlReceiver) } catch (e: Exception) { /* egal */ }
+        pipReceiverOn(false)
         super.onDestroy()
     }
 
@@ -231,6 +232,7 @@ class MainActivity : Activity() {
     // Wird das kleine Fenster geschlossen (statt wieder vergroessert), Video anhalten; sonst liefe es unsichtbar weiter
     override fun onPictureInPictureModeChanged(inPip: Boolean, config: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(inPip, config)
+        pipReceiverOn(inPip)
         if (inPip) return
         privHandler.postDelayed({
             if (!stopped) return@postDelayed
@@ -1263,6 +1265,7 @@ class MainActivity : Activity() {
                 view.setBackgroundColor(Color.BLACK)
                 fullscreenBars(view)
                 try { setPictureInPictureParams(pipParams(true)) } catch (e: Exception) { /* ohne Bild-in-Bild */ }
+                privHandler.postDelayed({ if (customView != null) refreshPip() }, 500)
             }
             override fun onHideCustomView() { closeFullscreen() }
         }
@@ -2903,10 +2906,68 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     }
 
     // ---------- Bild-in-Bild ----------
+    // Seitenverhaeltnis des echten Videos und die drei Knoepfe im kleinen Fenster (zurueck, Pause/Weiter, weiter) wie beim PC-Add-on
+    private var pipRatio = android.util.Rational(16, 9)
+    private var pipPaused = false
+    private val PIP_ACTION = "de.raphtor.browser.PIP_CONTROL"
+    private var pipReceiver: android.content.BroadcastReceiver? = null
+
+    private fun pipAction(code: Int, icon: Int, title: String): android.app.RemoteAction {
+        val pi = android.app.PendingIntent.getBroadcast(this, code, Intent(PIP_ACTION).setPackage(packageName).putExtra("c", code),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
+        return android.app.RemoteAction(android.graphics.drawable.Icon.createWithResource(this, icon), title, title, pi)
+    }
+
     private fun pipParams(auto: Boolean): android.app.PictureInPictureParams {
-        val b = android.app.PictureInPictureParams.Builder().setAspectRatio(android.util.Rational(16, 9))
+        val b = android.app.PictureInPictureParams.Builder().setAspectRatio(pipRatio)
+        b.setActions(listOf(
+            pipAction(0, android.R.drawable.ic_media_previous, "Zurück"),
+            if (pipPaused) pipAction(1, android.R.drawable.ic_media_play, "Weiter") else pipAction(1, android.R.drawable.ic_media_pause, "Pause"),
+            pipAction(2, android.R.drawable.ic_media_next, "Weiter")))
         if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(auto)
         return b.build()
+    }
+
+    // Skript fuer das Video im Vollbild (sonst das erste der Seite); liefert "Breite|Hoehe|pausiert"
+    private fun pipJs(action: String): String =
+        "(function(){var f=document.fullscreenElement||document.webkitFullscreenElement;var v=f?(f.tagName=='VIDEO'?f:f.querySelector('video')):null;v=v||document.querySelector('video');if(!v)return '';" +
+        action + "return v.videoWidth+'|'+v.videoHeight+'|'+(v.paused?1:0)})()"
+
+    private fun pipSkip(sel: String, dir: Int) =
+        "var b=document.querySelector('$sel');if(b&&b.offsetParent!==null){b.click()}else{try{v.currentTime=Math.max(0,v.currentTime+($dir))}catch(e){}}"
+
+    private fun pipState(r: String?) {
+        val p = (r ?: "").trim('"').split('|')
+        if (p.size < 3) return
+        val w = p[0].toIntOrNull() ?: 0; val h = p[1].toIntOrNull() ?: 0
+        if (w > 0 && h > 0 && w.toFloat() / h in 0.42f..2.39f) pipRatio = android.util.Rational(w, h)
+        pipPaused = p[2] == "1"
+        try { setPictureInPictureParams(pipParams(true)) } catch (e: Exception) { /* ohne Bild-in-Bild */ }
+    }
+
+    private fun refreshPip() { current?.web?.evaluateJavascript(pipJs("")) { pipState(it) } }
+
+    private fun pipControl(c: Int) {
+        val act = when (c) {
+            0 -> pipSkip(".ytp-prev-button", -10)
+            2 -> pipSkip(".ytp-next-button", 10)
+            else -> "if(v.paused){v.play()}else{v.pause()}"
+        }
+        current?.web?.evaluateJavascript(pipJs(act)) { pipState(it) }
+    }
+
+    private fun pipReceiverOn(on: Boolean) {
+        if (on && pipReceiver == null) {
+            val r = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) { if (i?.action == PIP_ACTION) pipControl(i.getIntExtra("c", 1)) }
+            }
+            pipReceiver = r
+            val f = android.content.IntentFilter(PIP_ACTION)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(r, f)
+        } else if (!on) {
+            pipReceiver?.let { try { unregisterReceiver(it) } catch (e: Exception) { /* egal */ } }
+            pipReceiver = null
+        }
     }
 
     private fun enterPip() {
