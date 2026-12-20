@@ -10,13 +10,13 @@ dependencies {
 }
 android {
     namespace 'de.raphtor.browser'
-    compileSdk 34
+    compileSdk 36
     defaultConfig {
         applicationId 'de.raphtor.browser'
         minSdk 26
-        targetSdk 34
-        versionCode 40
-        versionName '0.22.1'
+        targetSdk 36
+        versionCode 41
+        versionName '0.23.0'
     }
     def sp = new Properties()
     def spFile = new File(System.getenv('RAPHTOR_SIGNING') ?: 'H:/Eigene Games/Werkzeuge/android/signing.properties')
@@ -31,9 +31,12 @@ android {
             }
         }
     }
+    buildFeatures { buildConfig true }
     buildTypes {
-        debug { if (spFile.exists()) signingConfig signingConfigs.raphtor }
-        release { minifyEnabled false; if (spFile.exists()) signingConfig signingConfigs.raphtor }
+        debug { buildConfigField 'boolean', 'SELF_UPDATE', 'true'; if (spFile.exists()) signingConfig signingConfigs.raphtor }
+        release { buildConfigField 'boolean', 'SELF_UPDATE', 'true'; minifyEnabled false; if (spFile.exists()) signingConfig signingConfigs.raphtor }
+        // Fuer den Play Store: ohne eigene Update-Pruefung und ohne die Berechtigung zum Installieren von Apps
+        play { initWith release; matchingFallbacks = ['release']; buildConfigField 'boolean', 'SELF_UPDATE', 'false' }
     }
     packaging { resources { excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF" } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }

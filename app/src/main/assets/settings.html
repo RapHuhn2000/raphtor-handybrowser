@@ -163,7 +163,7 @@ function render() {
       toggle('autosync', 'Automatischer PC-Abgleich im WLAN'),
       link('Tresor vom PC importieren', 'Datei vault.bin auswählen', '', 'importvault'),
       link('Profil', 'Getrennte Daten, zum Beispiel für Arbeit und Privat', S.profile, 'profiles'))));
-  root.appendChild(section('Updates',
+  if (S.selfupdate) root.appendChild(section('Updates',
     card(link('Nach Updates suchen', 'Installierte Version ' + S.version, '', 'update'))));
   document.getElementById('foot').innerHTML = 'Raphtor Handybrowser <b>' + esc(S.version) + '</b><br>RapHuhn2000';
   window.scrollTo(0, y);

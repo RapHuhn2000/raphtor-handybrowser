@@ -145,6 +145,7 @@ class MainActivity : Activity() {
         // Fehlersuche: nur wenn die Marker-Datei existiert (per adb anlegbar), sonst aus
         if (File(filesDir, "debug.flag").exists()) WebView.setWebContentsDebuggingEnabled(true)
         buildUi()
+        registerBackCallback()
         sweepPrivate()
         Downloads.init(this)
         Downloads.onCheck = { i -> runOnUiThread { checkDialog(i) } }
@@ -168,7 +169,7 @@ class MainActivity : Activity() {
         }
         handleIntent(intent)
         val lastCheck = globalPrefs().getLong("lastUpdateCheck", 0L)
-        if (System.currentTimeMillis() - lastCheck > 12L * 3600 * 1000) {
+        if (BuildConfig.SELF_UPDATE && System.currentTimeMillis() - lastCheck > 12L * 3600 * 1000) {
             globalPrefs().edit().putLong("lastUpdateCheck", System.currentTimeMillis()).apply()
             checkUpdate(false)
         }
@@ -401,6 +402,16 @@ class MainActivity : Activity() {
         frame.addView(stageHost, FrameLayout.LayoutParams(-1, -1))
         stage = Stage(window, stageHost, BG)
         setContentView(frame)
+        if (Build.VERSION.SDK_INT >= 35) {
+            frame.setOnApplyWindowInsetsListener { v, ins ->
+                val b = ins.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
+                val ime = ins.getInsets(android.view.WindowInsets.Type.ime())
+                v.setPadding(b.left, b.top, b.right, maxOf(b.bottom, ime.bottom))
+                android.view.WindowInsets.CONSUMED
+            }
+            frame.requestApplyInsets()
+            window.insetsController?.setSystemBarsAppearance(0, android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+        }
         preferSmooth()
     }
 
@@ -800,6 +811,7 @@ class MainActivity : Activity() {
     private fun installedVersion() = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "0" } catch (e: Exception) { "0" }
 
     private fun checkUpdate(manual: Boolean) {
+        if (!BuildConfig.SELF_UPDATE) return
         Thread {
             try {
                 val c = java.net.URL(UPDATE_API).openConnection() as java.net.HttpURLConnection
@@ -858,6 +870,7 @@ class MainActivity : Activity() {
     // ---------- Wischen vom Rand: links = zurueck, rechts = vor ----------
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         lastTouch = System.currentTimeMillis()
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) pullBlocked = false
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && address.hasFocus()) {
             fun inside(v: View): Boolean {
                 if (v.visibility != View.VISIBLE) return false
@@ -1140,15 +1153,57 @@ class MainActivity : Activity() {
                     onPwMessage(message.data, origin, isMain, reply)
                 }
                 // Nur die eigene Einstellungsseite darf hier etwas aendern (Adresse wird beim Eintreffen geprueft)
+                // (Meldet eine Seite hier etwas Falsches, kann sie damit nur das Neuladen per Wischen abschalten)
+                androidx.webkit.WebViewCompat.addWebMessageListener(w, "RaphtorPull", setOf("*")) { _, message, _, _, _ ->
+                    if (message.data == "1") pullBlocked = true
+                }
                 androidx.webkit.WebViewCompat.addWebMessageListener(w, "RaphtorSettings", setOf("*")) { view, message, _, isMain, _ ->
                     onSettingsMessage(view, message.data, isMain)
                 }
                 if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
                     androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, PW_JS, setOf("*"))
+                if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
+                    androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, PULL_JS, setOf("*"))
             } catch (e: Exception) { /* ohne Vorschlaege weiterarbeiten */ }
         }
+        if (priv && androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER) &&
+            androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) try {
+            androidx.webkit.WebViewCompat.addWebMessageListener(w, "RaphtorPull", setOf("*")) { _, message, _, _, _ -> if (message.data == "1") pullBlocked = true }
+            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, PULL_JS, setOf("*"))
+        } catch (e: Exception) { /* ohne diese Hilfe weiterarbeiten */ }
         return w
     }
+
+    // Von der Seite beim Antippen gemeldet: hier darf Ziehen nach unten nicht neu laden
+    private var pullBlocked = false
+    private val PULL_JS = """
+(function () {
+  if (typeof RaphtorPull === 'undefined') return;
+  addEventListener('touchstart', function (e) {
+    try {
+      var path = e.composedPath ? e.composedPath() : [], block = false;
+      for (var i = 0; i < path.length && !block; i++) {
+        var n = path[i];
+        if (!n || n.nodeType !== 1) continue;
+        var c = getComputedStyle(n);
+        var scroller = n !== document.documentElement && n !== document.body && n.scrollHeight > n.clientHeight + 1 && /(auto|scroll)/.test(c.overflowY);
+        // Kasten in der Seite, der schon gescrollt ist (bei umgekehrten Listen wie Chats ist der Wert negativ)
+        if (Math.abs(n.scrollTop) > 0.5) block = true;
+        // Umgekehrte Liste (Chat): nach unten ziehen heisst dort "aeltere Nachrichten"
+        else if (scroller && c.flexDirection === 'column-reverse') block = true;
+        // Die Seite selbst scrollt nicht, der Finger liegt auf einer eigenen Liste: Ziehen gehoert der Liste
+        else if (scroller && document.scrollingElement && document.scrollingElement.scrollHeight <= innerHeight + 1) block = true;
+        // Seite verzichtet selbst auf das Ziehen (so haelt sich auch Chrome daran)
+        else if (c.overscrollBehaviorY && c.overscrollBehaviorY !== 'auto') block = true;
+        else if (c.touchAction === 'none' || c.touchAction === 'pan-x') block = true;
+        // Seite, die gar nicht selbst scrollt (eigene Scroll-Flaeche, Karte, Spiel)
+        else if ((n === document.documentElement || n === document.body) && c.overflowY === 'hidden') block = true;
+      }
+      if (block) RaphtorPull.postMessage('1');
+    } catch (x) {}
+  }, { capture: true, passive: true });
+})();
+"""
 
     private fun newTab(url: String, select: Boolean = true, priv: Boolean = false, lazy: Boolean = false): Tab {
         if (priv && !privSupported()) {
@@ -1165,7 +1220,7 @@ class MainActivity : Activity() {
             // Nach dem Hochscrollen (Wisch bis ganz oben) darf der Schwung nicht als Zieh-Geste zaehlen: sonst laedt die Seite ploetzlich neu
             var lastScrollAt = 0L
             w.setOnScrollChangeListener { _, _, _, _, _ -> lastScrollAt = android.os.SystemClock.uptimeMillis() }
-            setOnChildScrollUpCallback { _, _ -> tab.web.title == ERR_TITLE || android.os.SystemClock.uptimeMillis() - lastScrollAt < 450 }
+            setOnChildScrollUpCallback { _, _ -> tab.web.title == ERR_TITLE || pullBlocked || android.os.SystemClock.uptimeMillis() - lastScrollAt < 450 }
             isEnabled = (w.url ?: tab.url).let { it != START && it != SETTINGS }
             addView(w, ViewGroup.LayoutParams(-1, -1))
         }
@@ -3334,6 +3389,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         o.put("never", neverList().size)
         o.put("bgaudio", prefs().getBoolean("bgaudio", true))
         o.put("autosync", prefs().getBoolean("autosync", true))
+        o.put("selfupdate", BuildConfig.SELF_UPDATE)
         return o.toString()
     }
 
@@ -3393,7 +3449,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     }
 
     // Gruppen und Reihenfolge wie auf der Einstellungsseite am PC
-    private fun showSettings() = menu("Einstellungen", listOf(
+    private fun showSettings() = menu("Einstellungen", listOf<Pair<String, () -> Unit>>(
         "Werbeblocker" to HEADER,
         "Werbeblocker: " + (if (Blocker.enabled) "an" else "aus") + " (" + Blocker.blockedCount + " gesperrt)" to {
             Blocker.enabled = !Blocker.enabled; prefs().edit().putBoolean("adblock", Blocker.enabled).apply(); tabs.forEach { YtAds.set(it.web, Blocker.enabled) }; current?.web?.reload()
@@ -3449,9 +3505,10 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         "Tresor vom PC importieren" to { importVault() },
         "Profil: $profile" to { showProfiles() },
 
+    ) + (if (BuildConfig.SELF_UPDATE) listOf(
         "Updates" to HEADER,
         "Nach Updates suchen (Version " + installedVersion() + ")" to { checkUpdate(true) }
-    ))
+    ) else emptyList()))
 
     // Vollbild immer hier verlassen: sonst bleibt "beim Verlassen automatisch klein weiterschauen" an
     // und beim naechsten Wechsel landet der ganze Browser im kleinen Fenster
@@ -3525,19 +3582,31 @@ else{sessionStorage.setItem(k,"1");f.submit();}
     }
 
     // ---------- Zurueck-Taste ----------
+    // true = behandelt, false = nichts mehr zu schliessen (App verlassen)
+    private fun handleBack(): Boolean {
+        if (lockCover != null) { leaveLocked(); return true }
+        if (android.os.SystemClock.uptimeMillis() - fullscreenClosedAt < 600) return true   // derselbe Druck hat gerade das Vollbild beendet
+        if (overlayView == null && findBar.visibility == View.VISIBLE) { hideFind(); return true }
+        if (customView != null) { closeFullscreen(); return true }
+        if (overlayView != null) { closeOverlay(); return true }
+        if (address.hasFocus()) { address.clearFocus(); hideKeyboard(); return true }
+        val t = current
+        return when {
+            t != null && t.web.canGoBack() -> { navigate(-1); true }
+            tabs.size > 1 && t != null -> { closeTab(t); true }
+            else -> false
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (lockCover != null) { leaveLocked(); return }
-        if (android.os.SystemClock.uptimeMillis() - fullscreenClosedAt < 600) return   // derselbe Druck hat gerade das Vollbild beendet
-        if (overlayView == null && findBar.visibility == View.VISIBLE) { hideFind(); return }
-        if (customView != null) { closeFullscreen(); return }
-        if (overlayView != null) { closeOverlay(); return }
-        if (address.hasFocus()) { address.clearFocus(); hideKeyboard(); return }
-        val t = current
-        when {
-            t != null && t.web.canGoBack() -> navigate(-1)
-            tabs.size > 1 && t != null -> closeTab(t)
-            else -> super.onBackPressed()
+        if (!handleBack()) @Suppress("DEPRECATION") super.onBackPressed()
+    }
+
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
+            if (!handleBack()) { if (Build.VERSION.SDK_INT >= 31) moveTaskToBack(true) else finish() }
         }
     }
 }
