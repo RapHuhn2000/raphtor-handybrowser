@@ -145,6 +145,7 @@ function render() {
       toggle('striptrack', 'Tracking-Parameter aus Links entfernen'),
       toggle('searchsuggest', 'Suchvorschläge'),
       link('Seiten-Berechtigungen', 'Kamera, Mikrofon, Standort pro Seite', '', 'perms'),
+      link('Zertifikats-Freigaben', 'Seiten, die du trotz Warnung erlaubt hast', S.certs ? String(S.certs) : 'keine', 'certs'),
       toggle('privlock', 'Private Tabs mit Fingerabdruck sperren'))));
   root.appendChild(section('Tabs',
     card(

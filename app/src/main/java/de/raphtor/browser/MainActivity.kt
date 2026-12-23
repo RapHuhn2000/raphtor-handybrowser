@@ -83,6 +83,7 @@ class Tab(val web: WebView, val private: Boolean = false) {
     var url: String = START
     var thumb: Bitmap? = null
     var pending: String? = null   // wiederhergestellter Tab: erst laden, wenn er angezeigt wird
+    var navUrl: String? = null    // Adresse, zu der gerade gewechselt wird (fuer die Zertifikats-Nachfrage)
     var failed: String? = null    // Adresse, die nicht geladen werden konnte (Fehlerseite zeigt sie an)
     var saved: Bundle? = null    // entladener Tab: Zurueck-Verlauf bis zum naechsten Anzeigen
     var lastUsed = 0L
@@ -1211,6 +1212,7 @@ class MainActivity : Activity() {
             return current ?: tabs.firstOrNull() ?: newTab(START)
         }
         val w = createWebView(priv)
+        w.clearSslPreferences()   // gemerkte Freigaben verwaltet nur unsere eigene Liste
         val tab = Tab(w, priv)
         // Pro Tab eine eigene Zieh-Huelle (eine gemeinsame merkt sich den ersten Webview und misst spaeter falsch)
         tab.holder = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
@@ -1227,6 +1229,7 @@ class MainActivity : Activity() {
         tab.url = url
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
+                if (req.isForMainFrame) tab.navUrl = req.url.toString()
                 val u = req.url
                 val s = u.scheme ?: return false
                 if ((s == "http" || s == "https") && phishGuard(u.toString())) return true
@@ -1251,8 +1254,7 @@ class MainActivity : Activity() {
                 showErrorPage(view, req.url.toString(), err.description?.toString() ?: "Unbekannter Fehler")
             }
             override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, error: android.net.http.SslError) {
-                handler.cancel()
-                showErrorPage(view, error.url ?: (view.url ?: ""), "Das Sicherheitszertifikat der Seite ist ungültig oder abgelaufen. Aus Sicherheitsgründen wird die Seite nicht geöffnet.")
+                onCertError(tab, view, handler, error)
             }
             // Ohne diese Methode beendet Android die ganze App, wenn der Seiten-Prozess abstuerzt oder wegen Speichermangel stirbt
             override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
@@ -1267,6 +1269,7 @@ class MainActivity : Activity() {
             override fun onPageCommitVisible(view: WebView, url: String) { tab.onVisible?.invoke(); tab.onVisible = null }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 tab.media.clear()
+                tab.navUrl = url
                 tab.holder?.isEnabled = url != START && url != SETTINGS // auf der Startseite stoert Ziehen-zum-Neuladen beim Verschieben
                 applyDark(view, Uri.parse(url).host)
                 tab.url = url
@@ -2487,6 +2490,96 @@ class MainActivity : Activity() {
         if (f != null && (t.web.title == ERR_TITLE || t.web.url?.startsWith("data:") == true)) t.web.loadUrl(f) else t.web.reload()
     }
 
+    // ---------- Zertifikate, die Android nicht anerkennt: fragen statt einfach sperren ----------
+    // Gemerkt wird "host:port" mit dem Fingerabdruck. Aendert sich das Zertifikat, wird neu gefragt.
+    private val certSession = HashSet<String>()
+    private val certAsking = HashMap<String, MutableList<android.webkit.SslErrorHandler>>()
+    private fun certStore() = try { org.json.JSONObject(prefs().getString("certs", "{}") ?: "{}") } catch (e: Exception) { org.json.JSONObject() }
+    private fun originOf(u: String?): String? {
+        val x = Uri.parse(u ?: return null)
+        val host = x.host?.lowercase() ?: return null
+        if (x.scheme != "https" && x.scheme != "wss") return null
+        return host + ":" + (if (x.port > 0) x.port else 443)
+    }
+    private fun isLocalHost(h: String) = !h.contains('.') && !h.contains(':') || h == "localhost" ||
+        Regex("^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(1[6-9]|2\\d|3[01])\\.)[0-9.]+$").containsMatchIn(h) ||
+        Regex("\\.(local|lan|localhost|fritz\\.box|home\\.arpa)$").containsMatchIn(h)
+    private fun certPrint(c: android.net.http.SslCertificate): String? {
+        val raw = android.net.http.SslCertificate.saveState(c)?.getByteArray("x509-certificate") ?: return null
+        return java.security.MessageDigest.getInstance("SHA-256").digest(raw).joinToString(":") { "%02X".format(it) }
+    }
+
+    private fun onCertError(tab: Tab, view: WebView, handler: android.webkit.SslErrorHandler, error: android.net.http.SslError) {
+        val url = error.url ?: (view.url ?: "")
+        val origin = originOf(url)
+        // Nur fuer die aufgerufene Seite selbst fragen; eingebundene Inhalte fremder Adressen bleiben gesperrt
+        val main = origin != null && listOf(tab.navUrl, tab.url, view.url).any { originOf(it) == origin }
+        val print = certPrint(error.certificate)
+        if (origin == null || print == null) {
+            handler.cancel()
+            if (main) showErrorPage(view, url, "Das Sicherheitszertifikat der Seite ist ungültig oder abgelaufen.")
+            return
+        }
+        val key = "$origin|$print"
+        val known = certStore().optString(origin)
+        if (known == print || key in certSession) { handler.proceed(); return }
+        if (!main) { handler.cancel(); return }
+        certAsking[key]?.let { it.add(handler); return }
+        val waiting = mutableListOf(handler)
+        certAsking[key] = waiting
+        val host = origin.substringBeforeLast(':')
+        val why = when (error.primaryError) {
+            android.net.http.SslError.SSL_EXPIRED -> "Das Zertifikat ist abgelaufen."
+            android.net.http.SslError.SSL_IDMISMATCH -> "Das Zertifikat gehört zu einer anderen Adresse."
+            android.net.http.SslError.SSL_NOTYETVALID -> "Das Zertifikat ist noch nicht gültig."
+            android.net.http.SslError.SSL_UNTRUSTED -> "Niemand Offizielles hat das Zertifikat bestätigt (selbst erstellt)."
+            else -> "Das Zertifikat ist ungültig."
+        }
+        val advice = if (isLocalHost(host)) "Bei Routern, NAS, Proxmox oder Pi-hole im eigenen Netz ist das üblich."
+            else "Achtung: Das ist eine Seite im Internet. Jemand könnte mitlesen oder sich als diese Seite ausgeben. Verbinde nur, wenn du sicher bist, und gib dort keine Passwörter oder Zahlungsdaten ein."
+        val changed = if (known.isNotEmpty()) "\n\nDas Zertifikat ist NICHT mehr dasselbe wie beim letzten Mal." else ""
+        var done = false
+        fun answer(ok: Boolean) {
+            if (done) return
+            done = true
+            certAsking.remove(key)
+            waiting.forEach { if (ok) it.proceed() else it.cancel() }
+            if (!ok) showErrorPage(view, url, "$why Du hast die Verbindung abgebrochen.")
+        }
+        val d = darkDialog().setTitle("Unsichere Verbindung")
+            .setMessage("$host\n\n$why $advice$changed\n\nFingerabdruck: ${print.take(29)}…")
+            .setNegativeButton("Abbrechen") { _, _ -> answer(false) }
+            .setOnCancelListener { answer(false) }
+        if (tab.private) d.setPositiveButton("Nur diesmal") { _, _ -> certSession.add(key); answer(true) }
+        else {
+            d.setNeutralButton("Nur diesmal") { _, _ -> certSession.add(key); answer(true) }
+            d.setPositiveButton("Verbinden und merken") { _, _ ->
+                prefs().edit().putString("certs", certStore().put(origin, print).toString()).apply()
+                answer(true)
+            }
+        }
+        d.show()
+    }
+
+    // Liste der gemerkten Freigaben; hier werden sie auch wieder entfernt
+    private fun showCerts(after: () -> Unit) {
+        val store = certStore()
+        val hosts = store.keys().asSequence().toList().sorted()
+        if (hosts.isEmpty() && certSession.isEmpty()) { toast("Keine Zertifikats-Freigaben vorhanden"); return }
+        fun drop(list: List<String>) {
+            list.forEach { h -> store.remove(h); certSession.removeAll { it.startsWith("$h|") } }
+            prefs().edit().putString("certs", store.toString()).apply()
+            tabs.forEach { it.web.clearSslPreferences() }
+            toast("Freigabe entfernt")
+            after()
+        }
+        val all = (hosts + certSession.map { it.substringBefore('|') }).distinct().sorted()
+        darkDialog().setTitle("Freigabe zum Entfernen antippen")
+            .setItems(all.toTypedArray()) { _, i -> drop(listOf(all[i])) }
+            .setPositiveButton("Alle entfernen") { _, _ -> drop(all) }
+            .setNegativeButton("Schließen", null).show()
+    }
+
     private fun showErrorPage(view: WebView, url: String, reason: String) {
         tabs.firstOrNull { it.web === view }?.failed = url
         // Fehlerseite mit Minispiel (Raptor-Snake) aus den Assets, in den Farben des gewaehlten Designs; ohne Asset die einfache Seite
@@ -3390,6 +3483,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         o.put("bgaudio", prefs().getBoolean("bgaudio", true))
         o.put("autosync", prefs().getBoolean("autosync", true))
         o.put("selfupdate", BuildConfig.SELF_UPDATE)
+        o.put("certs", certStore().length())
         return o.toString()
     }
 
@@ -3402,6 +3496,7 @@ else{sessionStorage.setItem(k,"1");f.submit();}
         if (a.isNotEmpty()) {
             when (a) {
                 "perms" -> showSitePerms()
+                "certs" -> showCerts { pushSettings(w) }
                 "privlock" -> togglePrivLock()
                 "importvault" -> importVault()
                 "profiles" -> showProfiles()
